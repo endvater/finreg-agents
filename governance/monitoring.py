@@ -96,7 +96,7 @@ def collect_runs(output_dir: str | Path) -> list[dict]:
     if not out.exists():
         return []
     runs = []
-    for f in out.glob("governance_summary_*.json"):
+    for f in out.rglob("governance_summary_*.json"):
         if f.name == "governance_summary_latest.json":
             continue
         try:

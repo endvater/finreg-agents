@@ -104,7 +104,8 @@ def build_embedding(
 
 
 def _build_openai_embed(model: str, **kwargs):
-    _require_env("OPENAI_API_KEY", "openai (embeddings)")
+    if not kwargs.get("api_key"):
+        _require_env("OPENAI_API_KEY", "openai (embeddings)")
     try:
         from llama_index.embeddings.openai import OpenAIEmbedding
     except ImportError:
@@ -134,7 +135,10 @@ def _build_gemini_embed(model: str, **kwargs):
             "llama-index-embeddings-gemini ist nicht installiert. "
             "Installieren: pip install llama-index-embeddings-gemini"
         )
-    _require_env("GOOGLE_API_KEY", "gemini (embeddings)")
+    if not kwargs.get("api_key") and os.getenv("GEMINI_API_KEY"):
+        kwargs["api_key"] = os.environ["GEMINI_API_KEY"]
+    if not kwargs.get("api_key"):
+        _require_env("GOOGLE_API_KEY", "gemini (embeddings)")
     return GeminiEmbedding(model_name=model, **kwargs)
 
 
@@ -146,7 +150,8 @@ def _build_mistral_embed(model: str, **kwargs):
             "llama-index-embeddings-mistralai ist nicht installiert. "
             "Installieren: pip install llama-index-embeddings-mistralai"
         )
-    _require_env("MISTRAL_API_KEY", "mistral (embeddings)")
+    if not kwargs.get("api_key"):
+        _require_env("MISTRAL_API_KEY", "mistral (embeddings)")
     return MistralAIEmbedding(model_name=model, **kwargs)
 
 
@@ -193,11 +198,6 @@ def _resolve_provider(provider: str | None) -> str:
 
 
 def _require_env(var: str, provider: str) -> None:
-    if var == "GOOGLE_API_KEY" and not os.environ.get(var):
-        gemini_key = os.environ.get("GEMINI_API_KEY")
-        if gemini_key:
-            os.environ[var] = gemini_key
-            logger.info("GEMINI_API_KEY erkannt – als GOOGLE_API_KEY übernommen.")
     if not os.environ.get(var):
         raise EnvironmentError(
             f"Umgebungsvariable '{var}' fehlt für Embedding-Provider '{provider}'. "

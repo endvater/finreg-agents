@@ -19,7 +19,7 @@ Integration:
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from agents.llm_factory import build_llm
@@ -29,6 +29,7 @@ from agents.pruef_agent import (
     Befund,
     Bewertung,
     confidence_level_from_score,
+    CONFIDENCE_REVIEW_THRESHOLD,
     estimate_tokens,
     extract_json,
 )
@@ -102,7 +103,7 @@ class SkeptikerBefund:
     original_confidence: float
 
     # Skeptiker-Einschätzung
-    akzeptiert: bool  # Hat Skeptiker die orig. Bewertung akzeptiert?
+    akzeptiert: bool | None  # None bei übersprungenem Review
     bewertung_empfehlung: Optional[
         Bewertung
     ]  # Empfehlung des Skeptikers (None = akzeptiert)
@@ -118,6 +119,7 @@ class SkeptikerBefund:
 
     # Rohe LLM-Antwort
     skeptiker_raw: dict = field(default_factory=dict)
+    status: str = "reviewed"
 
 
 # ------------------------------------------------------------------ #
@@ -186,9 +188,14 @@ class SkeptikerAgent:
         model: str | None = None,
         temperature: float = 0.3,  # Etwas höher als PrueferAgent für kreativere Einwände
         only_konform: bool = False,  # Nur konform-Ratings challengen
+        api_key: str | None = None,
     ):
         self.llm = build_llm(
-            provider=provider, model=model, temperature=temperature, max_tokens=1500
+            provider=provider,
+            model=model,
+            temperature=temperature,
+            max_tokens=1500,
+            **({"api_key": api_key} if api_key else {}),
         )
         self.only_konform = only_konform
 
@@ -264,8 +271,7 @@ class SkeptikerAgent:
 
         evidenz_kontext = ""
         if evidenz_text:
-            # Evidenz kürzen um Token zu sparen (Skeptiker braucht nur Zusammenfassung)
-            evidenz_kontext = f"\n## VERFÜGBARE EVIDENZ (Auszug)\n{evidenz_text[:3000]}"
+            evidenz_kontext = f"\n## VERFÜGBARE EVIDENZ (Auszug)\n{evidenz_text}"
 
         user_prompt = f"""{befund_summary}
 
@@ -304,7 +310,8 @@ Antworte als JSON.
                     "Skeptiker JSON-Parse-Fehler für %s: %s", befund.prueffeld_id, e
                 )
                 return {
-                    "akzeptiert": True,
+                    "akzeptiert": False,
+                    "_failed": True,
                     "bewertung_empfehlung": None,
                     "einwaende": [f"Skeptiker-Review: JSON-Parse-Fehler ({e})"],
                     "staerken": [],
@@ -340,7 +347,8 @@ Antworte als JSON.
             last_exc,
         )
         return {
-            "akzeptiert": True,
+            "akzeptiert": False,
+            "_failed": True,
             "bewertung_empfehlung": None,
             "einwaende": [
                 f"Skeptiker-Review fehlgeschlagen: {type(last_exc).__name__}: {last_exc}"
@@ -360,7 +368,18 @@ Antworte als JSON.
     def _build_skeptiker_befund(self, befund: Befund, result: dict) -> SkeptikerBefund:
         """Baut den SkeptikerBefund aus dem LLM-Ergebnis."""
         token_usage = result.pop("_token_usage", {"input": 0, "output": 0, "total": 0})
-        akzeptiert = _to_bool(result.get("akzeptiert", True), True)
+        decision = result.get("akzeptiert")
+        failed = result.get("_failed") or str(decision).lower().strip() not in {
+            "true",
+            "1",
+            "yes",
+            "ja",
+            "false",
+            "0",
+            "no",
+            "nein",
+        }
+        akzeptiert = not failed and _to_bool(decision, False)
         einwaende = _to_str_list(result.get("einwaende", []))
         staerken = _to_str_list(result.get("staerken", []))
         fehlende_evidenz = _to_str_list(result.get("fehlende_evidenz", []))
@@ -390,6 +409,7 @@ Antworte als JSON.
             original_bewertung=befund.bewertung,
             original_confidence=befund.confidence,
             akzeptiert=akzeptiert,
+            status="failed" if failed else "reviewed",
             bewertung_empfehlung=empfehlung,
             einwaende=einwaende,
             staerken=staerken,
@@ -407,7 +427,8 @@ Antworte als JSON.
             prueffeld_id=befund.prueffeld_id,
             original_bewertung=befund.bewertung,
             original_confidence=befund.confidence,
-            akzeptiert=True,
+            akzeptiert=None,
+            status="skipped",
             bewertung_empfehlung=None,
             adjustierter_confidence=befund.confidence,
             token_usage={"input": 0, "output": 0, "total": 0},
@@ -463,6 +484,24 @@ def merge_befund_skeptiker(befund: Befund, skeptiker: SkeptikerBefund) -> Befund
     """
     hinweise = list(befund.validierungshinweise)
 
+    if skeptiker.status == "skipped":
+        return replace(
+            befund,
+            review_status="skipped",
+            review_erforderlich=befund.review_erforderlich
+            or befund.confidence < CONFIDENCE_REVIEW_THRESHOLD,
+        )
+    if skeptiker.status == "failed":
+        hinweise.append(
+            "Skeptiker-Review fehlgeschlagen. Manuelle Prüfung erforderlich."
+        )
+        hinweise.extend(skeptiker.einwaende)
+        return replace(
+            befund,
+            review_status="failed",
+            review_erforderlich=True,
+            validierungshinweise=hinweise,
+        )
     if not skeptiker.akzeptiert:
         hinweise.append(
             f"⚔️ Skeptiker widerspricht: Empfehlung '{skeptiker.bewertung_empfehlung.value if skeptiker.bewertung_empfehlung else 'unklar'}'"
@@ -484,6 +523,7 @@ def merge_befund_skeptiker(befund: Befund, skeptiker: SkeptikerBefund) -> Befund
     # Review erzwingen wenn Skeptiker nicht akzeptiert oder Einwände hat
     review_erforderlich = (
         befund.review_erforderlich
+        or skeptiker.adjustierter_confidence < CONFIDENCE_REVIEW_THRESHOLD
         or not skeptiker.akzeptiert
         or len(skeptiker.einwaende) >= EINWAND_ESKALATION_THRESHOLD
     )
@@ -502,21 +542,28 @@ def merge_befund_skeptiker(befund: Befund, skeptiker: SkeptikerBefund) -> Befund
             enriched["skeptiker_tag"] = "accepted"
         claim_list.append(enriched)
 
-    return Befund(
-        prueffeld_id=befund.prueffeld_id,
-        frage=befund.frage,
+    level = confidence_level_from_score(skeptiker.adjustierter_confidence)
+    if level == "high" and befund.confidence_guards.get("passed") is False:
+        level = "medium"
+    return replace(
+        befund,
+        review_status="accepted" if skeptiker.akzeptiert else "objected",
         bewertung=Bewertung.DISPUTED if disputed else befund.bewertung,
-        begruendung=befund.begruendung,
-        belegte_textstellen=befund.belegte_textstellen,
-        empfehlungen=befund.empfehlungen,
-        mangel_text=befund.mangel_text,
-        schweregrad=befund.schweregrad,
-        quellen=befund.quellen,
-        confidence=skeptiker.adjustierter_confidence,  # Angepasste Confidence
-        confidence_level=confidence_level_from_score(skeptiker.adjustierter_confidence),
-        confidence_guards=befund.confidence_guards,
-        low_confidence_reasons=befund.low_confidence_reasons,
-        token_usage=befund.token_usage,
+        disputed_positions=(
+            {
+                **(befund.disputed_positions or {}),
+                "pruefer": (befund.disputed_positions or {}).get(
+                    "pruefer", befund.bewertung.value
+                ),
+                "skeptiker": skeptiker.bewertung_empfehlung.value
+                if skeptiker.bewertung_empfehlung
+                else "unklar",
+            }
+            if disputed
+            else befund.disputed_positions
+        ),
+        confidence=skeptiker.adjustierter_confidence,
+        confidence_level=level,
         claim_list=claim_list,
         review_erforderlich=review_erforderlich,
         validierungshinweise=hinweise,

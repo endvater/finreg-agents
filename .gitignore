@@ -39,3 +39,5 @@ streamlit_tmp_docs/
 
 # Generierte Eval-Laufzeit-Dokumente
 eval_runtime/
+**/.checkpoints/
+.coverage*

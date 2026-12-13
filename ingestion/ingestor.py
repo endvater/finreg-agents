@@ -57,6 +57,7 @@ class GwGIngestor:
 
         self.pdf_reader = PDFReader()
         self._seen_hashes: set[str] = set()
+        self._hashes_by_path: dict[str, str] = {}
 
     # ------------------------------------------------------------------ #
     # Public: Haupteinstiegspunkt
@@ -72,6 +73,8 @@ class GwGIngestor:
               screenshots/    → System-Screenshots (PNG/JPG)
               logs/           → Systemlogs (TXT/CSV)
         """
+        self._seen_hashes.clear()
+        self._hashes_by_path.clear()
         base = Path(base_path)
         all_docs: list[Document] = []
 
@@ -88,6 +91,16 @@ class GwGIngestor:
             if folder.exists():
                 logger.info("Ingesting %s/ ...", folder_name)
                 docs = handler(folder)
+                # Stabile Kennungen für Belegstellen, auch beim erneuten Einlesen.
+                for i, doc in enumerate(docs):
+                    digest = self._hashes_by_path.get(doc.metadata.get("file_path"))
+                    if digest:
+                        doc.metadata["file_hash"] = digest
+                        doc.excluded_embed_metadata_keys.extend(
+                            ["file_hash", "file_path"]
+                        )
+                    identity = f"{folder_name}:{digest}:{i}:{doc.text}"
+                    doc.id_ = hashlib.sha256(identity.encode()).hexdigest()
                 all_docs.extend(docs)
                 logger.info("  → %d Dokument(e) / Chunks geladen", len(docs))
 
@@ -114,6 +127,7 @@ class GwGIngestor:
             logger.debug("Duplikat übersprungen: %s", path.name)
             return True
         self._seen_hashes.add(fh)
+        self._hashes_by_path[str(path)] = fh
         return False
 
     # ------------------------------------------------------------------ #

@@ -114,3 +114,24 @@ def decide_route(
         f"Datenklasse '{dc}' erlaubt fremdgehostete Verarbeitung; nutze '{provider}'.",
         pv,
     )
+
+
+def validate_local_endpoint() -> None:
+    """Nur Betreiber dürfen zusätzliche selbst gehostete Ollama-Ziele freigeben."""
+    import os
+    from urllib.parse import urlsplit
+
+    endpoint = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    dest = urlsplit(endpoint)
+    approved = {"localhost", "127.0.0.1", "::1", "ollama", "host.docker.internal"}
+    approved.update(
+        h.strip().lower()
+        for h in os.getenv("FINREG_LOCAL_OLLAMA_HOSTS", "").split(",")
+        if h.strip()
+    )
+    if (
+        dest.scheme not in {"http", "https"}
+        or dest.hostname not in approved
+        or dest.username is not None
+    ):
+        raise ValueError("OLLAMA_HOST ist nicht als lokales Ziel freigegeben.")

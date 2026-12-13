@@ -94,7 +94,6 @@ with tab_over:
                 }
                 for r in runs
             ],
-            use_container_width=True,
         )
 
 # ── Qualität & Confidence ───────────────────────────────────────────────────
@@ -137,7 +136,9 @@ with tab_evid:
             "kein Fehler, sondern QS-Signal (Block L)."
         )
         traces = (
-            sorted(Path(OUT).glob("decision_trace_*.jsonl"))
+            sorted(
+                Path(OUT).rglob("decision_trace_*.jsonl"), key=lambda path: path.name
+            )
             if Path(OUT).exists()
             else []
         )
@@ -145,7 +146,7 @@ with tab_evid:
             from governance.trace import what_changed
 
             st.subheader("what_changed (zwei jüngste Traces)")
-            st.dataframe(what_changed(traces[-2], traces[-1]), use_container_width=True)
+            st.dataframe(what_changed(traces[-2], traces[-1]))
     else:
         st.info("Keine Läufe.")
 
@@ -162,7 +163,6 @@ with tab_route:
         st.subheader("Tatsächliches Routing je Lauf")
         st.dataframe(
             [{"run_id": r["run_id"], **(r.get("route") or {})} for r in runs],
-            use_container_width=True,
         )
 
 # ── Eval & Release-Gate ─────────────────────────────────────────────────────
@@ -175,7 +175,9 @@ with tab_eval:
                 continue
             status = "✅ PASS" if gate.get("passed") else "⛔ BLOCKED"
             with st.expander(f"{r['run_id']} – {status}"):
-                st.dataframe(gate.get("checks", []), use_container_width=True)
+                st.write(gate.get("note", ""))
+                if gate.get("checks"):
+                    st.dataframe(gate["checks"])
                 if r.get("eval"):
                     st.json(r["eval"])
     else:
@@ -194,7 +196,6 @@ with tab_eval:
             }
             for reg in ["gwg", "amlr", "micar", "macomp", "kwg_crr"]
         ],
-        use_container_width=True,
     )
     st.subheader("Eval-Splits (Security / Chaos / Drift)")
     st.json(eval_sets_summary())

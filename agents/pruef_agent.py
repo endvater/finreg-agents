@@ -11,7 +11,7 @@ Ein Agent pro Prüffeld: RAG-Suche → Qualitäts-Gate → LLM-Bewertung → Val
   - Einheitliches Framework (nur LangChain, kein LlamaIndex-LLM)
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Optional
 import json
@@ -23,7 +23,13 @@ from collections import Counter
 from llama_index.core import VectorStoreIndex
 from llama_index.core.retrievers import VectorIndexRetriever
 from agents.llm_factory import build_llm
-from agents.provenance import ClaimProvenance, annotate_claims
+from agents.provenance import (
+    ClaimProvenance,
+    annotate_claims,
+    supporting_nodes,
+    source_id,
+    _get_chunk_id,
+)
 from agents.term_checker import TermDriftChecker
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -71,6 +77,8 @@ class Befund:
     term_drift_warnings: list[str] = field(default_factory=list)
     claim_provenance: list[ClaimProvenance] = field(default_factory=list)
     disputed_positions: Optional[dict] = None
+    review_status: str = "not_requested"
+    model_evaluated: bool = False
 
 
 @dataclass
@@ -103,6 +111,7 @@ class AdversarialErgebnis:
     adversarial_bewertung: Bewertung
     schwachstellen: list[str] = field(default_factory=list)
     fehlende_nachweise: list[str] = field(default_factory=list)
+    failed: bool = False
 
 
 # ------------------------------------------------------------------ #
@@ -123,6 +132,18 @@ Relevante Rechtsrahmen: MaRisk 2023 (AT/BT), §25a KWG, EBA-Leitlinien.""",
 Du führst eine Prüfung gemäß WpHG und MaComp durch.
 Relevante Rechtsrahmen: WpHG, MaComp, MAR (EU) Nr. 596/2014, MiFID II.""",
 }
+
+ADDITIONAL_CONTEXTS = {
+    "amlr": "EU-Geldwäschepaket (AMLR, AMLD6 und AMLA)",
+    "micar": "MiCAR, Zulassung und Pflichten von Kryptowerte-Dienstleistern",
+    "macomp": "MaComp, WpHG und organisatorische Anforderungen an Wertpapierdienstleister",
+    "kwg_crr": "KWG, CRR und CRD, insbesondere Eigenmittel, Liquidität und Governance",
+}
+for key, context in ADDITIONAL_CONTEXTS.items():
+    SYSTEM_PROMPTS[key] = (
+        f"Du prüfst {context}. Nutze die im Prüffeld angegebenen Rechtsgrundlagen "
+        "und Kriterien. Leite keine weiteren Pflichten aus anderen Katalogen ab."
+    )
 
 SYSTEM_PROMPT_TEMPLATE = """{regulatorik_kontext}
 
@@ -172,6 +193,18 @@ Prüfrahmen: MaRisk 2023 (AT/BT), §25a KWG, EBA-Leitlinien.""",
 Deine Aufgabe: Finde alle Gründe, warum die geprüfte Compliance-Anforderung NICHT oder nur unzureichend erfüllt sein könnte.
 Prüfrahmen: WpHG, MaComp, MAR (EU) Nr. 596/2014, MiFID II.""",
 }
+
+for key, context in ADDITIONAL_CONTEXTS.items():
+    ADVERSARIAL_SYSTEM_PROMPTS[key] = (
+        f"Du prüfst die Belege kritisch im Kontext {context}. "
+        "Suche Widersprüche, fehlende Nachweise und Grenzen der angegebenen Rechtsgrundlagen."
+    )
+
+
+def validate_context(key):
+    if not SYSTEM_PROMPTS.get(key) or not ADVERSARIAL_SYSTEM_PROMPTS.get(key):
+        raise ValueError(f"Unvollständiger Prüfkontext für {key!r}")
+
 
 ADVERSARIAL_PROMPT_TEMPLATE = """{regulatorik_kontext}
 
@@ -329,6 +362,10 @@ def evaluate_confidence_guards(
 
 # Bekannte Paragraphen-Muster je Regulatorik
 KNOWN_LAW_PATTERNS = {
+    "amlr": re.compile(r"Art\.\s*\d+.*(AMLR|AMLD|AMLA|2024/16)"),
+    "micar": re.compile(r"Art\.\s*\d+.*(MiCAR|2023/111[34])", re.I),
+    "macomp": re.compile(r"(MaComp|§\s*\d+.*WpHG|Art\.\s*\d+.*(MiFID|MAR|2017/565))"),
+    "kwg_crr": re.compile(r"(§\s*\d+.*KWG|Art\.\s*\d+.*(CRR|CRD|575/2013))"),
     "gwg": re.compile(r"§\s*\d+[a-z]?\s*(Abs\.\s*\d+)?\s*(GwG|KWG)"),
     "dora": re.compile(r"Art\.\s*\d+\s*(Abs\.\s*\d+)?\s*DORA"),
     "marisk": re.compile(
@@ -507,47 +544,36 @@ def build_claim_annotations(
     if not raw_claims:
         return []
 
-    provenance = []
-    seen = set()
-    for node in nodes:
-        md = getattr(node, "metadata", {}) or {}
-        signature = (
-            str(md.get("source", "unbekannt")),
-            str(md.get("chunk_id", "")),
-            str(md.get("page_label", md.get("start_char_idx", ""))),
-        )
-        if signature in seen:
-            continue
-        seen.add(signature)
-        provenance.append(
+    claims = []
+    for idx, claim in enumerate(raw_claims, 1):
+        hits = list(supporting_nodes(claim, nodes))
+        sources = {source_id(n) for n in hits if source_id(n)}
+        provenance = []
+        for n in hits:
+            md = getattr(n, "metadata", {}) or {}
+            provenance.append(
+                {
+                    "id": f"C{idx}-P{len(provenance) + 1}",
+                    "source": md.get("source", "unbekannt"),
+                    "chunk_id": md.get("chunk_id") or _get_chunk_id(n),
+                    "position": md.get("page_label", md.get("start_char_idx")),
+                }
+            )
+        claims.append(
             {
-                "id": f"P{len(provenance) + 1}",
-                "source": signature[0],
-                "chunk_id": signature[1] or None,
-                "position": signature[2] or None,
+                "claim_id": f"C{idx}",
+                "text": claim,
+                "status": "corroborated"
+                if len(sources) >= 2
+                else "single-sourced"
+                if hits
+                else "unverified",
+                "provenance_ids": [r["id"] for r in provenance],
+                "provenance": provenance,
+                "skeptiker_tag": "none",
             }
         )
-
-    source_count = len(retrieved_sources)
-    status = (
-        "corroborated"
-        if source_count >= 2
-        else "single-sourced"
-        if source_count == 1
-        else "unverified"
-    )
-    provenance_ids = [p["id"] for p in provenance]
-    return [
-        {
-            "claim_id": f"C{idx + 1}",
-            "text": claim,
-            "status": status,
-            "provenance_ids": provenance_ids,
-            "provenance": provenance,
-            "skeptiker_tag": "none",
-        }
-        for idx, claim in enumerate(raw_claims)
-    ]
+    return claims
 
 
 # ------------------------------------------------------------------ #
@@ -613,9 +639,16 @@ class PrueferAgent:
         retrieval_score_min: float = RETRIEVAL_SCORE_MIN,
         adversarial: bool = False,
         evidence_relevance_filter: bool = False,
+        api_key: str | None = None,
     ):
+        validate_context(regulatorik)
         self.retriever = VectorIndexRetriever(index=index, similarity_top_k=top_k)
-        self.llm = build_llm(provider=provider, model=model, temperature=temperature)
+        self.llm = build_llm(
+            provider=provider,
+            model=model,
+            temperature=temperature,
+            **({"api_key": api_key} if api_key else {}),
+        )
         self.regulatorik = regulatorik
         self.retrieval_score_min = retrieval_score_min
         self.adversarial = adversarial
@@ -624,12 +657,10 @@ class PrueferAgent:
         self.relevance_filter_drops = []
 
         # System-Prompt für die gewählte Regulatorik
-        kontext = SYSTEM_PROMPTS.get(regulatorik, SYSTEM_PROMPTS["gwg"])
+        kontext = SYSTEM_PROMPTS[regulatorik]
         self.system_prompt = SYSTEM_PROMPT_TEMPLATE.format(regulatorik_kontext=kontext)
         if self.adversarial:
-            adv_kontext = ADVERSARIAL_SYSTEM_PROMPTS.get(
-                regulatorik, ADVERSARIAL_SYSTEM_PROMPTS["gwg"]
-            )
+            adv_kontext = ADVERSARIAL_SYSTEM_PROMPTS[regulatorik]
             self.adversarial_system_prompt = ADVERSARIAL_PROMPT_TEMPLATE.format(
                 regulatorik_kontext=adv_kontext
             )
@@ -637,6 +668,7 @@ class PrueferAgent:
     def pruefe_feld(self, prueffeld: dict) -> Befund:
         """Hauptmethode: Prüft ein einzelnes Prüffeld und gibt einen Befund zurück."""
 
+        self.last_evidence = ""
         # 1. Relevante Evidenz aus dem Index holen
         evidenz_nodes = self._retrieve_evidence(prueffeld)
         allowed_types = set(prueffeld.get("input_typen", []))
@@ -716,6 +748,7 @@ class PrueferAgent:
 
         # 3. Evidenz formatieren (nur gute Nodes)
         evidenz_text = self._format_evidence(good_nodes, prueffeld)
+        self.last_evidence = evidenz_text
         retrieved_sources = {
             (n.metadata or {}).get("source", "unbekannt") for n in good_nodes
         }
@@ -725,6 +758,7 @@ class PrueferAgent:
 
         # 4. LLM-Bewertung
         llm_result = self._evaluate_with_llm(prueffeld, evidenz_text)
+        model_ok = not llm_result.pop("_failed", False)
         token_usage = llm_result.pop(
             "_token_usage", {"input": 0, "output": 0, "total": 0}
         )
@@ -762,7 +796,7 @@ class PrueferAgent:
 
         # 7. Confidence-basierte Entscheidung
         bewertung_str = llm_result.get("bewertung", "nicht_prüfbar")
-        review_erforderlich = False
+        review_erforderlich = not model_ok or bewertung_str == "nicht_prüfbar"
 
         if confidence < CONFIDENCE_AUTO_REJECT:
             bewertung_str = "nicht_prüfbar"
@@ -809,7 +843,7 @@ class PrueferAgent:
                 ],
             )
         )
-        retrieved_chunk_texts = [n.get_content() for n in good_nodes]
+        retrieved_chunk_texts = [n.get_content()[:2000] for n in good_nodes]
         drift_warnings = TermDriftChecker().check_befund(
             befund_text=befund_text_for_drift,
             regulatorik=self.regulatorik,
@@ -845,6 +879,7 @@ class PrueferAgent:
             validierungshinweise=val_warnings,
             term_drift_warnings=drift_warnings,
             claim_provenance=claim_prov,
+            model_evaluated=model_ok,
         )
         if adv_ergebnis is not None:
             befund = _merge_adversarial(befund, adv_ergebnis)
@@ -924,7 +959,10 @@ class PrueferAgent:
             score = getattr(node, "score", None)
             score_str = f" (Relevanz: {score:.2f})" if score else ""
 
-            lines.append(f"--- Evidenz {i}: {source} [{input_type}]{score_str} ---")
+            lines.append(
+                f"--- Evidenz {i}: {source} [{input_type}]{score_str} "
+                f"Dokument-ID {source_id(node) or 'unbekannt'}, Abschnitt {_get_chunk_id(node)} ---"
+            )
 
             if input_type == "screenshot":
                 lines.append(
@@ -966,6 +1004,7 @@ Finde alle Schwachstellen. Antworte als JSON.
             HumanMessage(content=user_prompt),
         ]
 
+        failed = True
         result = {
             "bewertung": "nicht_prüfbar",
             "schwachstellen": [],
@@ -974,7 +1013,12 @@ Finde alle Schwachstellen. Antworte als JSON.
         for attempt in range(LLM_MAX_RETRIES):
             try:
                 response = self.llm.invoke(messages)
-                result = extract_json(response.content)
+                candidate = extract_json(response.content)
+                if isinstance(candidate, dict) and candidate.get("bewertung") in [
+                    v.value for v in Bewertung if v != Bewertung.DISPUTED
+                ]:
+                    result = candidate
+                    failed = False
                 break
             except json.JSONDecodeError:
                 logger.warning(
@@ -1000,8 +1044,9 @@ Finde alle Schwachstellen. Antworte als JSON.
         return AdversarialErgebnis(
             prueffeld_id=prueffeld["id"],
             adversarial_bewertung=adv_bewertung,
-            schwachstellen=result.get("schwachstellen", []),
-            fehlende_nachweise=result.get("fehlende_nachweise", []),
+            schwachstellen=result.get("schwachstellen") or [],
+            fehlende_nachweise=result.get("fehlende_nachweise") or [],
+            failed=failed,
         )
 
     def _evaluate_with_llm(self, prueffeld: dict, evidenz_text: str) -> dict:
@@ -1036,6 +1081,10 @@ Bewerte dieses Prüffeld und antworte als JSON.
             try:
                 response = self.llm.invoke(messages)
                 parsed = extract_json(response.content)
+                if not isinstance(parsed, dict) or parsed.get("bewertung") not in {
+                    v.value for v in Bewertung if v != Bewertung.DISPUTED
+                }:
+                    raise json.JSONDecodeError("Ungültige Bewertung", "", 0)
                 output_tokens = estimate_tokens(response.content)
                 parsed["_token_usage"] = {
                     "input": prompt_input_tokens,
@@ -1047,6 +1096,7 @@ Bewerte dieses Prüffeld und antworte als JSON.
                 # Parse-Fehler: Retry hilft hier nicht
                 return {
                     "bewertung": "nicht_prüfbar",
+                    "_failed": True,
                     "begruendung": f"LLM-Antwort konnte nicht als JSON geparst werden: {e}",
                     "belegte_textstellen": [],
                     "mangel_text": None,
@@ -1076,6 +1126,7 @@ Bewerte dieses Prüffeld und antworte als JSON.
 
         return {
             "bewertung": "nicht_prüfbar",
+            "_failed": True,
             "begruendung": (
                 f"API-Fehler nach {LLM_MAX_RETRIES} Versuchen: "
                 f"{type(last_exc).__name__}: {last_exc}"
@@ -1107,6 +1158,19 @@ def _merge_adversarial(befund: Befund, adv: AdversarialErgebnis) -> Befund:
       1   → Leicht strenger → kleine Confidence-Penalty + Hinweis
       ≥2  → Wesentlich strenger → größere Penalty + Review erzwingen
     """
+    if adv.failed:
+        return replace(
+            befund,
+            review_erforderlich=True,
+            low_confidence_reasons=[
+                *befund.low_confidence_reasons,
+                "ADVERSARIAL_FAILED",
+            ],
+            validierungshinweise=[
+                *befund.validierungshinweise,
+                "Adversariale Gegenprüfung fehlgeschlagen. Manuelle Prüfung erforderlich.",
+            ],
+        )
     sev_normal = BEWERTUNG_SEVERITY.get(befund.bewertung.value, 3)
     sev_adv = BEWERTUNG_SEVERITY.get(adv.adversarial_bewertung.value, 3)
     divergenz = sev_adv - sev_normal  # positiv = adversarial strenger
@@ -1115,7 +1179,7 @@ def _merge_adversarial(befund: Befund, adv: AdversarialErgebnis) -> Befund:
     confidence_delta = 0.0
     review_erforderlich = befund.review_erforderlich
     neue_bewertung = befund.bewertung
-    disputed_positions: Optional[dict] = None
+    disputed_positions = befund.disputed_positions
 
     if divergenz <= 0:
         hinweise.append(
@@ -1162,26 +1226,17 @@ def _merge_adversarial(befund: Befund, adv: AdversarialErgebnis) -> Befund:
 
     new_confidence = max(0.0, round(befund.confidence - confidence_delta, 3))
 
-    return Befund(
-        prueffeld_id=befund.prueffeld_id,
-        frage=befund.frage,
+    level = confidence_level_from_score(new_confidence)
+    if level == "high" and befund.confidence_guards.get("passed") is False:
+        level = "medium"
+    return replace(
+        befund,
         bewertung=neue_bewertung,
-        begruendung=befund.begruendung,
-        belegte_textstellen=befund.belegte_textstellen,
-        empfehlungen=befund.empfehlungen,
-        mangel_text=befund.mangel_text,
-        schweregrad=befund.schweregrad,
-        quellen=befund.quellen,
         confidence=new_confidence,
-        confidence_level=befund.confidence_level,
-        confidence_guards=befund.confidence_guards,
-        low_confidence_reasons=befund.low_confidence_reasons,
-        token_usage=befund.token_usage,
-        claim_list=befund.claim_list,
-        review_erforderlich=review_erforderlich,
+        confidence_level=level,
+        review_erforderlich=review_erforderlich
+        or new_confidence < CONFIDENCE_REVIEW_THRESHOLD,
         validierungshinweise=hinweise,
-        term_drift_warnings=befund.term_drift_warnings,
-        claim_provenance=befund.claim_provenance,
         disputed_positions=disputed_positions,
     )
 

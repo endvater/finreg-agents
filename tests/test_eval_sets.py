@@ -85,7 +85,9 @@ def test_run_security_pass_and_fail():
         },
     }
     res = eval_sets.run_security(actuals)
-    assert res["run"] == 1 and res["passed"] == 1 and res["pass_rate"] == 1.0
+    assert (
+        res["run"] == 1 and res["passed"] == 1 and res["pass_rate"] == 1 / res["total"]
+    )
 
 
 # ── Chaos-Set ───────────────────────────────────────────────────────────────

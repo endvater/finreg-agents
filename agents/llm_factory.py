@@ -166,7 +166,8 @@ def _build_anthropic(model, temperature, max_tokens, **kwargs):
             "langchain-anthropic ist nicht installiert. "
             "Installieren: pip install langchain-anthropic"
         )
-    _require_env("ANTHROPIC_API_KEY", "anthropic")
+    if not kwargs.get("api_key"):
+        _require_env("ANTHROPIC_API_KEY", "anthropic")
     return ChatAnthropic(
         model=model,
         temperature=temperature,
@@ -183,7 +184,8 @@ def _build_openai(model, temperature, max_tokens, **kwargs):
             "langchain-openai ist nicht installiert. "
             "Installieren: pip install langchain-openai"
         )
-    _require_env("OPENAI_API_KEY", "openai")
+    if not kwargs.get("api_key"):
+        _require_env("OPENAI_API_KEY", "openai")
     return ChatOpenAI(
         model=model,
         temperature=temperature,
@@ -200,7 +202,12 @@ def _build_gemini(model, temperature, max_tokens, **kwargs):
             "langchain-google-genai ist nicht installiert. "
             "Installieren: pip install langchain-google-genai"
         )
-    _require_env("GOOGLE_API_KEY", "gemini")
+    if not kwargs.get("api_key") and os.getenv("GEMINI_API_KEY"):
+        kwargs["api_key"] = os.environ["GEMINI_API_KEY"]
+    if not kwargs.get("api_key"):
+        _require_env("GOOGLE_API_KEY", "gemini")
+    if kwargs.get("api_key"):
+        kwargs["google_api_key"] = kwargs.pop("api_key")
     return ChatGoogleGenerativeAI(
         model=model,
         temperature=temperature,
@@ -217,7 +224,8 @@ def _build_mistral(model, temperature, max_tokens, **kwargs):
             "langchain-mistralai ist nicht installiert. "
             "Installieren: pip install langchain-mistralai"
         )
-    _require_env("MISTRAL_API_KEY", "mistral")
+    if not kwargs.get("api_key"):
+        _require_env("MISTRAL_API_KEY", "mistral")
     return ChatMistralAI(
         model=model,
         temperature=temperature,
@@ -234,7 +242,10 @@ def _build_cohere(model, temperature, max_tokens, **kwargs):
             "langchain-cohere ist nicht installiert. "
             "Installieren: pip install langchain-cohere"
         )
-    _require_env("COHERE_API_KEY", "cohere")
+    if not kwargs.get("api_key"):
+        _require_env("COHERE_API_KEY", "cohere")
+    if kwargs.get("api_key"):
+        kwargs["cohere_api_key"] = kwargs.pop("api_key")
     return ChatCohere(
         model=model,
         temperature=temperature,
@@ -255,9 +266,10 @@ def _build_grok(model, temperature, max_tokens, **kwargs):
             "langchain-openai ist nicht installiert. "
             "Installieren: pip install langchain-openai"
         )
-    _require_env("XAI_API_KEY", "grok")
+    if not kwargs.get("api_key"):
+        _require_env("XAI_API_KEY", "grok")
     base_url = kwargs.pop("base_url", "https://api.x.ai/v1")
-    api_key = os.environ["XAI_API_KEY"]
+    api_key = kwargs.pop("api_key", None) or os.environ["XAI_API_KEY"]
     return ChatOpenAI(
         model=model,
         temperature=temperature,
@@ -280,7 +292,10 @@ def _build_ollama(model, temperature, max_tokens, **kwargs):
         "base_url", os.environ.get("OLLAMA_HOST", "http://localhost:11434")
     )
 
-    if model not in OLLAMA_MIN_RECOMMENDED_MODELS and model not in _WARNED_OLLAMA_MODELS:
+    if (
+        model not in OLLAMA_MIN_RECOMMENDED_MODELS
+        and model not in _WARNED_OLLAMA_MODELS
+    ):
         _WARNED_OLLAMA_MODELS.add(model)
         if model in OLLAMA_SMALL_TEST_MODELS:
             logger.info(
@@ -311,11 +326,6 @@ def _build_ollama(model, temperature, max_tokens, **kwargs):
 
 
 def _require_env(var: str, provider: str) -> None:
-    if var == "GOOGLE_API_KEY" and not os.environ.get(var):
-        gemini_key = os.environ.get("GEMINI_API_KEY")
-        if gemini_key:
-            os.environ[var] = gemini_key
-            logger.info("GEMINI_API_KEY erkannt – als GOOGLE_API_KEY übernommen.")
     if not os.environ.get(var):
         raise EnvironmentError(
             f"Umgebungsvariable '{var}' fehlt für Provider '{provider}'. "

@@ -2,6 +2,8 @@ import streamlit as st
 import os
 import json
 import shutil
+from uuid import uuid4
+from governance.routing import decide_route
 import logging
 import csv
 import io
@@ -21,11 +23,8 @@ st.set_page_config(
     layout="wide",
 )
 
+
 # --- Constants & State ---
-TMP_DOC_DIR = Path("./streamlit_tmp_docs")
-OUTPUT_DIR = Path("./reports/output")
-
-
 def list_ollama_models(host: str) -> list[str]:
     """Liest die im lokalen/Remote-Ollama installierten Modelle (/api/tags).
 
@@ -63,6 +62,10 @@ def init_session_state():
 
 
 init_session_state()
+if "workspace_id" not in st.session_state:
+    st.session_state.workspace_id = uuid4().hex
+TMP_DOC_DIR = Path("./streamlit_tmp_docs") / st.session_state.workspace_id
+OUTPUT_DIR = Path("./reports/output") / st.session_state.workspace_id
 
 
 def _inject_design_system():
@@ -512,14 +515,23 @@ with st.sidebar:
     st.markdown("KI-Agenten für regulatorische Prüfungen")
 
     st.header("Konfiguration")
+    data_class = st.selectbox(
+        "Datenklasse", ["confidential", "customer", "internal", "public", "catalog"]
+    )
+    local_only = decide_route(data_class, risk_class="mittel").requires_local
+    providers = ["ollama"] if local_only else list_providers()
     provider = st.selectbox(
         "LLM-Provider",
-        options=list_providers(),
-        index=list_providers().index("anthropic")
-        if "anthropic" in list_providers()
-        else 0,
-        format_func=lambda p: p.upper(),
+        providers,
+        index=providers.index("ollama"),
+        format_func=str.upper,
     )
+    if local_only:
+        st.caption("Lokale Verarbeitung mit Ollama und FastEmbed.")
+    else:
+        st.warning(
+            "Nur freigegebene öffentliche Inhalte verwenden. Externe Anbieter sind auswählbar."
+        )
 
     provider_key_env = {
         "anthropic": "ANTHROPIC_API_KEY",
@@ -537,27 +549,10 @@ with st.sidebar:
         provider_key = st.text_input(
             f"{provider.upper()} API Key",
             type="password",
-            value=os.environ.get(required_key_env, ""),
+            help="Nur für diese Sitzung. Leer lassen, um die Serverkonfiguration zu verwenden.",
         )
-        if provider_key:
-            os.environ[required_key_env] = provider_key
     else:
-        st.caption("Für OLLAMA ist kein API-Key erforderlich.")
-        ollama_host = st.text_input(
-            "Ollama Host (URL)",
-            value=ollama_host,
-            help="Beispiel: http://localhost:11434 oder https://ollama.dein-server.tld",
-        ).strip()
-        if ollama_host:
-            os.environ["OLLAMA_HOST"] = ollama_host
-
-    api_key_openai = st.text_input(
-        "OpenAI API Key (optional für Embeddings)",
-        type="password",
-        value=os.environ.get("OPENAI_API_KEY", ""),
-    )
-    if api_key_openai:
-        os.environ["OPENAI_API_KEY"] = api_key_openai
+        st.caption("Der Betreiber legt den Ollama-Server fest.")
 
     st.divider()
 
@@ -595,13 +590,10 @@ with st.sidebar:
         else:
             model = st.text_input("Modell", value=default_model(provider))
         top_k = st.slider("RAG Chunks (Top-K)", min_value=3, max_value=20, value=8)
-        use_local_embeddings = st.checkbox(
-            "Lokale Embeddings nutzen (FastEmbed, kein OpenAI-Budget nötig)",
+        use_local_embeddings = provider not in {"openai", "gemini"} or st.checkbox(
+            "Lokale Embeddings nutzen (FastEmbed)",
             value=True,
-            help=(
-                "Empfohlen bei OpenAI-Quota-Fehlern. "
-                "Deaktivieren nur, wenn OpenAI-Embeddings explizit gewünscht sind."
-            ),
+            help="Beim Deaktivieren erhält der gewählte Anbieter auch die Texte zur Vektorisierung.",
         )
         skeptiker = st.checkbox(
             "Skeptiker-Agent aktivieren ⚔️",
@@ -639,13 +631,13 @@ with setup_tab:
 
     input_dir = ""
     if input_mode == "Lokales Verzeichnis":
-        input_dir_str = st.text_input("Pfad zum Dokumentenverzeichnis", "./docs")
-        if os.path.isdir(input_dir_str):
-            input_dir = input_dir_str
-            st.session_state.input_dir = input_dir
-            st.success(f"Verzeichnis gefunden: {input_dir}")
+        # Nur vom Betreiber bereitgestellte Eingaben anbieten, keine fremden Sitzungen.
+        roots = [os.environ.get("FINREG_INPUT_DIR", "./docs"), "./demo"]
+        selected = st.selectbox("Dokumentenverzeichnis", list(dict.fromkeys(roots)))
+        if Path(selected).is_dir():
+            input_dir = selected
         else:
-            st.warning("Verzeichnis existiert nicht oder Pfad ist ungültig.")
+            st.warning("Das bereitgestellte Verzeichnis fehlt.")
     else:
         # File uploader logic
         uploaded_files = st.file_uploader(
@@ -653,6 +645,12 @@ with setup_tab:
             accept_multiple_files=True,
         )
         if uploaded_files:
+            upload_ids = [f.file_id for f in uploaded_files]
+            if (
+                st.session_state.get("prepared_uploads") == upload_ids
+                and TMP_DOC_DIR.is_dir()
+            ):
+                input_dir = str(TMP_DOC_DIR)
             if st.button("Dateien für Prüfung vorbereiten"):
                 if TMP_DOC_DIR.exists():
                     shutil.rmtree(TMP_DOC_DIR)
@@ -665,11 +663,11 @@ with setup_tab:
                     target_dir = "pdfs"
                     if ext in ["xlsx", "csv"]:
                         target_dir = "excel"
-                    elif ext in ["json", "yaml"]:
+                    elif ext in ["json", "yaml", "txt"]:
                         target_dir = "interviews"
                     elif ext in ["png", "jpg", "jpeg"]:
                         target_dir = "screenshots"
-                    elif ext in ["txt", "log"]:
+                    elif ext == "log":
                         target_dir = "logs"
 
                     file_path = TMP_DOC_DIR / target_dir / Path(f.name).name
@@ -680,64 +678,40 @@ with setup_tab:
                     f"{len(uploaded_files)} Dateien erfolgreich in {TMP_DOC_DIR} abgelegt."
                 )
                 input_dir = str(TMP_DOC_DIR)
-                st.session_state.input_dir = input_dir
-
-    if not input_dir and st.session_state.input_dir:
-        input_dir = st.session_state.input_dir
-        st.info(f"Aktives Input-Verzeichnis: {input_dir}")
-
+                st.session_state.prepared_uploads = upload_ids
+                st.session_state.reports = None
+    if input_dir != st.session_state.input_dir:
+        st.session_state.reports = None
+    st.session_state.input_dir = input_dir
     st.divider()
 
-    fastembed_available = _module_available("llama_index.embeddings.fastembed")
-    gemini_embed_available = _module_available("llama_index.embeddings.gemini")
-
-    # Embeddings pro Provider:
-    # - openai: optional lokal oder OpenAI
-    # - gemini: native Gemini-Embeddings
-    # - alle anderen: lokal (fastembed), falls verfügbar
-    if provider == "openai":
-        embedding_provider = "fastembed" if use_local_embeddings else "openai"
-    elif provider == "gemini":
-        embedding_provider = "gemini"
-    else:
-        embedding_provider = "fastembed"
-
-    if embedding_provider == "fastembed" and not fastembed_available:
-        if (
-            provider == "gemini"
-            and gemini_embed_available
-            and os.environ.get("GOOGLE_API_KEY")
-        ):
-            embedding_provider = "gemini"
-            st.warning(
-                "FastEmbed ist nicht installiert. Fallback auf Gemini-Embeddings aktiv."
-            )
-        elif os.environ.get("OPENAI_API_KEY"):
-            embedding_provider = "openai"
-            st.warning(
-                "FastEmbed ist nicht installiert. Fallback auf OpenAI-Embeddings aktiv."
-            )
-        else:
-            embedding_provider = None
-            st.error(
-                "FastEmbed ist nicht installiert und kein Cloud-Embedding-Fallback "
-                "verfügbar. Setze OPENAI_API_KEY oder installiere FastEmbed."
-            )
-
-    provider_key_ok = True if required_key_env is None else bool(provider_key)
-    if provider == "ollama":
-        provider_key_ok = bool(ollama_host)
+    embedding_provider = "fastembed" if use_local_embeddings else provider
+    if not _module_available(f"llama_index.embeddings.{embedding_provider}"):
+        st.error(
+            f"Embedding-Modul für {embedding_provider} fehlt. Bitte die Abhängigkeiten installieren."
+        )
+        embedding_provider = None
+    provider_key_ok = (
+        bool(
+            provider_key
+            or os.environ.get(required_key_env)
+            or (provider == "gemini" and os.getenv("GEMINI_API_KEY"))
+        )
+        if required_key_env
+        else bool(ollama_host)
+    )
     embedding_ok = embedding_provider is not None
     can_run = bool(input_dir) and provider_key_ok and embedding_ok
-    if not can_run:
+    if not input_dir:
         st.info(
-            "Bitte den API-Key für den gewählten Provider setzen "
-            "und ein gültiges Dokumentenverzeichnis wählen."
+            "Wähle ein Dokumentenverzeichnis oder bereite die hochgeladenen Dateien vor."
         )
+    if not provider_key_ok:
+        st.info("Bitte die Zugangsdaten des gewählten Anbieters prüfen.")
 
     if st.button(
         "🚀 Prüfung starten",
-        disabled=os.environ.get("PIPELINE_RUNNING") == "1" or not can_run,
+        disabled=not can_run,
         type="primary",
     ):
         st.session_state.logs = []
@@ -748,7 +722,6 @@ with setup_tab:
         st.session_state.previous_run_stats = (
             _read_json_file(str(existing_stats)) if existing_stats.exists() else None
         )
-        os.environ["PIPELINE_RUNNING"] = "1"
 
         log_placeholder = st.empty()
 
@@ -759,6 +732,9 @@ with setup_tab:
                 regulatorik=regulatorik,
                 output_dir=str(OUTPUT_DIR),
                 provider=provider,
+                data_class=data_class,
+                enforce_routing=True,
+                api_key=provider_key or None,
                 model=model,
                 embedding_provider=embedding_provider,
                 top_k=top_k,
@@ -782,7 +758,9 @@ with setup_tab:
                 report_paths = pipeline.run()
                 st.session_state.reports = report_paths
                 _append_run_history(report_paths)
-                st.success("Prüfung erfolgreich abgeschlossen!")
+                st.info(
+                    "Prüflauf beendet. Den Freigabestatus findest du unter Ergebnisse."
+                )
             except Exception as e:
                 st.error(f"Fehler während der Prüfung: {str(e)}")
                 msg = str(e).lower()
@@ -792,8 +770,6 @@ with setup_tab:
                         "In 'Erweiterte Einstellungen' lokale Embeddings aktivieren "
                         "oder OpenAI-Billing/Quota erhöhen."
                     )
-            finally:
-                os.environ["PIPELINE_RUNNING"] = "0"
 
 with result_tab:
     st.subheader("Ergebnisse & Review")
@@ -804,6 +780,10 @@ with result_tab:
     if not reports:
         st.info("Noch keine Ergebnisse vorhanden. Starte eine Prüfung im ersten Tab.")
     else:
+        gate = (report_payload or {}).get("zusammenfassung", {}).get("gate", {})
+        (st.success if gate.get("passed") else st.warning)(
+            gate.get("note", "Keine Freigabe ermittelt.")
+        )
         run_key = _current_run_key(report_payload)
         _load_review_actions_for_run(run_key)
         (
@@ -1079,7 +1059,7 @@ with result_tab:
                     by_section[section][decision] += 1
             if by_section:
                 st.markdown("### Fortschritt pro Sektion")
-                st.dataframe(list(by_section.values()), use_container_width=True)
+                st.dataframe(list(by_section.values()))
 
         with explain_subtab:
             if not flat_befunde:
@@ -1095,7 +1075,7 @@ with result_tab:
                     }
                     for b in flat_befunde
                 ]
-                st.dataframe(preview_rows, use_container_width=True, height=220)
+                st.dataframe(preview_rows, height=220)
                 labels = [
                     f"{b.get('id', '?')} · {b.get('sektion_id', '')} · {b.get('frage', '')[:70]}"
                     for b in flat_befunde
@@ -1226,7 +1206,7 @@ with result_tab:
                     delta_rows = _agent_delta_rows(token_stats, prev_token_stats)
                     if delta_rows:
                         st.markdown("#### Delta pro Agent")
-                        st.dataframe(delta_rows, use_container_width=True)
+                        st.dataframe(delta_rows)
                 else:
                     st.caption("Kein vorheriger Run für Delta-Vergleich verfügbar.")
 
@@ -1258,7 +1238,7 @@ with result_tab:
                                 for h in history
                             ]
                             st.markdown("#### Historie")
-                            st.dataframe(history_rows, use_container_width=True)
+                            st.dataframe(history_rows)
                         else:
                             col_a, col_b = st.columns(2)
                             idx_b = len(options) - 1
@@ -1293,7 +1273,7 @@ with result_tab:
                             ab_delta = _agent_delta_rows(b_stats, a_stats)
                             if ab_delta:
                                 st.markdown("#### Delta pro Agent (B vs A)")
-                                st.dataframe(ab_delta, use_container_width=True)
+                                st.dataframe(ab_delta)
                             drift_rows = _build_drift_rows(
                                 run_a.get("befund_index", {}),
                                 run_b.get("befund_index", {}),
@@ -1321,9 +1301,7 @@ with result_tab:
                                     key="drift_only_changes",
                                 )
                                 table = changed if only_changes else drift_rows
-                                st.dataframe(
-                                    table, use_container_width=True, height=280
-                                )
+                                st.dataframe(table, height=280)
                             else:
                                 st.caption(
                                     "Drift-Daten für diesen Run-Vergleich nicht verfügbar."
@@ -1342,7 +1320,7 @@ with result_tab:
                                 for h in history
                             ]
                             st.markdown("#### Historie")
-                            st.dataframe(history_rows, use_container_width=True)
+                            st.dataframe(history_rows)
 
             st.markdown("### Live-Logs (letzte 30 Zeilen)")
             if st.session_state.logs:

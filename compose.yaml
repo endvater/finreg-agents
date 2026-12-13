@@ -17,8 +17,8 @@ services:
       # macht host.docker.internal auch unter Linux auflösbar (Mac/Win automatisch)
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./docs:/app/docs
-      - ./reports:/app/reports
+      - ./docs:/app/docs:ro
+      - ./reports/output:/app/reports/output
       - ./streamlit_tmp_docs:/app/streamlit_tmp_docs
     restart: unless-stopped
 
@@ -57,7 +57,7 @@ services:
     environment:
       - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
     volumes:
-      - ./reports:/app/reports
+      - ./reports/output:/app/reports/output
       - ./eval_runtime:/app/eval_runtime
     depends_on:
       ollama:
