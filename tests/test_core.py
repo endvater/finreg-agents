@@ -435,7 +435,7 @@ class TestSkeptikerAgent:
         agent = SkeptikerAgent()
         befund = self._make_befund(bewertung=Bewertung.NICHT_PRUEFBAR, confidence=0.0)
         result = agent.reviewe(befund, self._make_prueffeld())
-        assert result.akzeptiert is True
+        assert result.akzeptiert is None and result.status == "skipped"
         assert result.adjustierter_confidence == 0.0
 
     def test_pass_through_low_confidence(self):
@@ -443,7 +443,7 @@ class TestSkeptikerAgent:
         agent = SkeptikerAgent()
         befund = self._make_befund(confidence=SKEPTIKER_MIN_CONFIDENCE - 0.1)
         result = agent.reviewe(befund, self._make_prueffeld())
-        assert result.akzeptiert is True
+        assert result.akzeptiert is None and result.status == "skipped"
         assert result.adjustierter_confidence == befund.confidence
 
     def test_only_konform_skips_nicht_konform(self):
@@ -451,7 +451,7 @@ class TestSkeptikerAgent:
         agent = SkeptikerAgent(only_konform=True)
         befund = self._make_befund(bewertung=Bewertung.NICHT_KONFORM, confidence=0.8)
         result = agent.reviewe(befund, self._make_prueffeld())
-        assert result.akzeptiert is True
+        assert result.akzeptiert is None and result.status == "skipped"
 
     def test_confidence_penalty_applied(self):
         """Confidence-Penalty wird bei Einwänden abgezogen."""
@@ -758,12 +758,10 @@ class TestPipelineScopeValidation:
     @patch("pipeline.PrueferAgent")
     @patch("pipeline.VectorStoreIndex")
     @patch("pipeline.build_embedding")
-    @patch("pipeline.Settings")
     @patch("pipeline.GwGIngestor")
     def test_run_raises_if_no_fields_processed(
         self,
         mock_ingestor_cls,
-        mock_settings,
         _mock_embedding,
         mock_vector_store_index,
         _mock_pruefer_cls,
@@ -773,7 +771,6 @@ class TestPipelineScopeValidation:
         mock_ingestor.ingest_directory.return_value = [object()]
         mock_ingestor_cls.return_value = mock_ingestor
         mock_vector_store_index.from_documents.return_value = MagicMock()
-        mock_settings.embed_model = None
 
         pipeline = AuditPipeline(
             input_dir="demo",
@@ -789,12 +786,10 @@ class TestPipelineScopeValidation:
     @patch("pipeline.PrueferAgent")
     @patch("pipeline.VectorStoreIndex")
     @patch("pipeline.build_embedding")
-    @patch("pipeline.Settings")
     @patch("pipeline.GwGIngestor")
     def test_run_stops_at_review_budget_and_writes_checkpoint_meta(
         self,
         mock_ingestor_cls,
-        mock_settings,
         _mock_embedding,
         mock_vector_store_index,
         mock_pruefer_cls,
@@ -805,10 +800,9 @@ class TestPipelineScopeValidation:
         mock_ingestor.ingest_directory.return_value = [object()]
         mock_ingestor_cls.return_value = mock_ingestor
         mock_vector_store_index.from_documents.return_value = MagicMock()
-        mock_settings.embed_model = None
 
         befund = Befund(
-            prueffeld_id="GWG-S01-01",
+            prueffeld_id="S01-01",
             frage="Testfrage",
             bewertung=Bewertung.KONFORM,
             begruendung="ok",
@@ -840,8 +834,9 @@ class TestPipelineScopeValidation:
             review_budget=1,
             verbose=False,
         )
-        pipeline.run()
-
+        with pytest.raises(ReviewBudgetExceeded):
+            pipeline.run()
+        mock_bericht.generiere_alle_berichte.assert_not_called()
         assert mock_pruefer.pruefe_feld.call_count == 1
         meta_path = tmp_path / ".checkpoints" / "checkpoint_meta.json"
         assert meta_path.exists()
@@ -1092,6 +1087,7 @@ class _FakeNodeWithScore:
 
     def __init__(self, node_id: str, text: str):
         self.node = _FakeNodeInner(node_id, text)
+        self.node.metadata = {"source": node_id + ".pdf"}
 
     def get_content(self):
         return self.node.text
@@ -1108,7 +1104,7 @@ class TestAnnotateClaims:
         return _FakeNodeWithScore(node_id, text)
 
     def test_annotate_claims_corroborated(self):
-        """Sentence with keywords present in 2+ chunks → CORROBORATED."""
+        """Sentence with keywords present in 2+ source documents → CORROBORATED."""
         from agents.provenance import CorroborationStatus, annotate_claims
 
         # Sentence with distinctive keywords (>3 chars, not stopwords)
@@ -1322,12 +1318,10 @@ class TestReviewBudget:
     @patch("pipeline.PrueferAgent")
     @patch("pipeline.VectorStoreIndex")
     @patch("pipeline.build_embedding")
-    @patch("pipeline.Settings")
     @patch("pipeline.GwGIngestor")
     def test_review_budget_pauses_pipeline(
         self,
         mock_ingestor_cls,
-        mock_settings,
         _mock_embedding,
         mock_vector_store_index,
         mock_pruefer_cls,
@@ -1339,15 +1333,16 @@ class TestReviewBudget:
         mock_ingestor.ingest_directory.return_value = [object()]
         mock_ingestor_cls.return_value = mock_ingestor
         mock_vector_store_index.from_documents.return_value = MagicMock()
-        mock_settings.embed_model = None
 
         # Create mock agent that returns 3 befunde with review_erforderlich=True
         mock_agent = MagicMock()
-        mock_agent.pruefe_feld.side_effect = [
-            _make_befund_with_review(True),
-            _make_befund_with_review(True),
-            _make_befund_with_review(True),
-        ]
+
+        def review(feld):
+            b = _make_befund_with_review(True)
+            b.prueffeld_id = feld["id"]
+            return b
+
+        mock_agent.pruefe_feld.side_effect = review
         mock_pruefer_cls.return_value = mock_agent
 
         pipeline = AuditPipeline(
@@ -1365,8 +1360,8 @@ class TestReviewBudget:
         checkpoint_path = tmp_path / ".checkpoints" / "checkpoint_latest.json"
         assert checkpoint_path.exists()
 
-    def test_load_completed_sektion_ids(self, tmp_path):
-        """_load_completed_sektion_ids reads section IDs from checkpoint file."""
+    def test_reject_legacy_incomplete_checkpoint(self, tmp_path):
+        """Alte Checkpoints enthalten keine vollständigen Befunde."""
         checkpoint_dir = tmp_path / ".checkpoints"
         checkpoint_dir.mkdir(parents=True)
         checkpoint_path = checkpoint_dir / "checkpoint_latest.json"
@@ -1389,7 +1384,5 @@ class TestReviewBudget:
             resume=True,
         )
 
-        completed = pipeline._load_completed_sektion_ids(checkpoint_dir)
-        assert "S01" in completed
-        assert "S02" in completed
-        assert len(completed) == 2
+        with pytest.raises(ValueError, match="veralteter Checkpoint"):
+            pipeline.run()

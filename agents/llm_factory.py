@@ -23,6 +23,8 @@ import logging
 import os
 from typing import Any
 
+from governance.routing import ollama_endpoint
+
 logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ #
@@ -71,6 +73,25 @@ OLLAMA_MIN_RECOMMENDED_MODELS = {
     "mistral",
     "mixtral",
 }
+
+# Kleine Modelle für Tests/lokale Ausführung (geringe Prüfqualität, aber lauffähig).
+# Sie lösen einen einmaligen Hinweis aus statt der vollen Qualitätswarnung.
+OLLAMA_SMALL_TEST_MODELS = {
+    "gemma4:e2b",
+    "gemma4:e4b",
+    "gemma4:e2b-mlx",
+    "gemma4:e4b-mlx",
+    "gemma3:1b",
+    "gemma3:4b",
+    "gemma2:2b",
+    "llama3.2:1b",
+    "llama3.2:3b",
+    "qwen2.5:0.5b",
+    "qwen2.5:1.5b",
+}
+
+# Verhindert wiederholte Warnungen je Modell (eine Warnung pro Prozess/Modell).
+_WARNED_OLLAMA_MODELS: set[str] = set()
 
 
 # ------------------------------------------------------------------ #
@@ -147,7 +168,8 @@ def _build_anthropic(model, temperature, max_tokens, **kwargs):
             "langchain-anthropic ist nicht installiert. "
             "Installieren: pip install langchain-anthropic"
         )
-    _require_env("ANTHROPIC_API_KEY", "anthropic")
+    if not kwargs.get("api_key"):
+        _require_env("ANTHROPIC_API_KEY", "anthropic")
     return ChatAnthropic(
         model=model,
         temperature=temperature,
@@ -164,7 +186,8 @@ def _build_openai(model, temperature, max_tokens, **kwargs):
             "langchain-openai ist nicht installiert. "
             "Installieren: pip install langchain-openai"
         )
-    _require_env("OPENAI_API_KEY", "openai")
+    if not kwargs.get("api_key"):
+        _require_env("OPENAI_API_KEY", "openai")
     return ChatOpenAI(
         model=model,
         temperature=temperature,
@@ -181,7 +204,12 @@ def _build_gemini(model, temperature, max_tokens, **kwargs):
             "langchain-google-genai ist nicht installiert. "
             "Installieren: pip install langchain-google-genai"
         )
-    _require_env("GOOGLE_API_KEY", "gemini")
+    if not kwargs.get("api_key") and os.getenv("GEMINI_API_KEY"):
+        kwargs["api_key"] = os.environ["GEMINI_API_KEY"]
+    if not kwargs.get("api_key"):
+        _require_env("GOOGLE_API_KEY", "gemini")
+    if kwargs.get("api_key"):
+        kwargs["google_api_key"] = kwargs.pop("api_key")
     return ChatGoogleGenerativeAI(
         model=model,
         temperature=temperature,
@@ -198,7 +226,8 @@ def _build_mistral(model, temperature, max_tokens, **kwargs):
             "langchain-mistralai ist nicht installiert. "
             "Installieren: pip install langchain-mistralai"
         )
-    _require_env("MISTRAL_API_KEY", "mistral")
+    if not kwargs.get("api_key"):
+        _require_env("MISTRAL_API_KEY", "mistral")
     return ChatMistralAI(
         model=model,
         temperature=temperature,
@@ -215,7 +244,10 @@ def _build_cohere(model, temperature, max_tokens, **kwargs):
             "langchain-cohere ist nicht installiert. "
             "Installieren: pip install langchain-cohere"
         )
-    _require_env("COHERE_API_KEY", "cohere")
+    if not kwargs.get("api_key"):
+        _require_env("COHERE_API_KEY", "cohere")
+    if kwargs.get("api_key"):
+        kwargs["cohere_api_key"] = kwargs.pop("api_key")
     return ChatCohere(
         model=model,
         temperature=temperature,
@@ -236,9 +268,10 @@ def _build_grok(model, temperature, max_tokens, **kwargs):
             "langchain-openai ist nicht installiert. "
             "Installieren: pip install langchain-openai"
         )
-    _require_env("XAI_API_KEY", "grok")
+    if not kwargs.get("api_key"):
+        _require_env("XAI_API_KEY", "grok")
     base_url = kwargs.pop("base_url", "https://api.x.ai/v1")
-    api_key = os.environ["XAI_API_KEY"]
+    api_key = kwargs.pop("api_key", None) or os.environ["XAI_API_KEY"]
     return ChatOpenAI(
         model=model,
         temperature=temperature,
@@ -257,17 +290,26 @@ def _build_ollama(model, temperature, max_tokens, **kwargs):
             "langchain-ollama ist nicht installiert. "
             "Installieren: pip install langchain-ollama"
         )
-    base_url = kwargs.pop(
-        "base_url", os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-    )
+    base_url = kwargs.pop("base_url", None) or ollama_endpoint()
 
-    if model not in OLLAMA_MIN_RECOMMENDED_MODELS:
-        logger.warning(
-            "Ollama-Modell '%s' ist nicht in der empfohlenen Modell-Liste für "
-            "regulatorische Prüfqualität. Empfohlen: %s",
-            model,
-            sorted(OLLAMA_MIN_RECOMMENDED_MODELS),
-        )
+    if (
+        model not in OLLAMA_MIN_RECOMMENDED_MODELS
+        and model not in _WARNED_OLLAMA_MODELS
+    ):
+        _WARNED_OLLAMA_MODELS.add(model)
+        if model in OLLAMA_SMALL_TEST_MODELS:
+            logger.info(
+                "Ollama-Modell '%s' ist ein kleines Test-Modell – lauffähig, aber für "
+                "regulatorische Prüfqualität nicht geeignet (nur Test/lokal).",
+                model,
+            )
+        else:
+            logger.warning(
+                "Ollama-Modell '%s' ist nicht in der empfohlenen Modell-Liste für "
+                "regulatorische Prüfqualität. Empfohlen: %s",
+                model,
+                sorted(OLLAMA_MIN_RECOMMENDED_MODELS),
+            )
 
     return ChatOllama(
         model=model,
@@ -284,11 +326,6 @@ def _build_ollama(model, temperature, max_tokens, **kwargs):
 
 
 def _require_env(var: str, provider: str) -> None:
-    if var == "GOOGLE_API_KEY" and not os.environ.get(var):
-        gemini_key = os.environ.get("GEMINI_API_KEY")
-        if gemini_key:
-            os.environ[var] = gemini_key
-            logger.info("GEMINI_API_KEY erkannt – als GOOGLE_API_KEY übernommen.")
     if not os.environ.get(var):
         raise EnvironmentError(
             f"Umgebungsvariable '{var}' fehlt für Provider '{provider}'. "
@@ -302,7 +339,16 @@ def list_providers() -> list[str]:
 
 
 def default_model(provider: str) -> str:
-    """Gibt das Default-Modell für einen Provider zurück."""
+    """Gibt das Default-Modell für einen Provider zurück.
+
+    Für Ollama wird ein gesetztes OLLAMA_MODEL-Env vorrangig verwendet – so lässt sich
+    das lokale Modell (z. B. ein kleines gemma) global wählen, ohne überall --model zu
+    setzen.
+    """
     if provider not in PROVIDER_DEFAULTS:
         raise ValueError(f"Unbekannter Provider: '{provider}'")
+    if provider == "ollama":
+        env_model = os.environ.get("OLLAMA_MODEL")
+        if env_model:
+            return env_model
     return PROVIDER_DEFAULTS[provider]["model"]

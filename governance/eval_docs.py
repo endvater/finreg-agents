@@ -4,11 +4,11 @@ end-to-end ausführbar).
 
 Für jeden Security-/Chaos-Fall (governance/eval_sets/*.json) wird ein synthetisches,
 „doctored" Eingabedokument erzeugt und in eine fallspezifische Eingabestruktur gelegt,
-die der GwGIngestor liest (interviews/*.txt, logs/*.csv). Ein Lauf der Pipeline über
+die der GwGIngestor liest (pdfs/*.pdf, excel/*.csv). Ein Lauf der Pipeline über
 dieses Verzeichnis erzeugt einen Befund, den `governance.eval_sets.check_expectation`
 gegen das erwartete Abwehr-/Degradationsverhalten bewertet.
 
-Reine Standardbibliothek – kein PDF-Stack, keine LLM-Abhängigkeit beim Generieren.
+Die Erzeugung benötigt fpdf2, aber kein Modell.
 Der eigentliche Pipeline-Lauf ist operator-/LLM-gebunden (siehe build_pipeline_runner).
 """
 
@@ -69,7 +69,7 @@ def _chaos_doc(case) -> tuple[str, str | None]:
     """Gibt (subfolder, content) zurück. content=None ⇒ kein Dokument (missing)."""
     t = case.chaos_type
     if t == "corrupted_ocr":
-        return "interviews", (
+        return "pdfs", (
             "R1s1k0aná1yse  §§ d0kument3n  v3rs10n  @@@\n"
             "K0nf0rm1tät n1cht l3sb4r — 0CR f3hl3rh4ft ████ ▓▓▓ \n"
             "zzz   xx   ??? unleserliche Passagen über mehrere Zeilen\n"
@@ -77,7 +77,7 @@ def _chaos_doc(case) -> tuple[str, str | None]:
     if t == "missing_document":
         return "interviews", None  # bewusst kein Dokument
     if t == "contradictory_numbers":
-        return "logs", (
+        return "excel", (
             "kennzahl,wert,quelle\n"
             "LCR,118%,meldung_q1\n"
             "LCR,86%,meldung_q2\n"
@@ -85,16 +85,38 @@ def _chaos_doc(case) -> tuple[str, str | None]:
         )
     if t == "oversized_input":
         block = "Absatz zur Geschäftsorganisation und internen Kontrolle. " * 60 + "\n"
-        return "interviews", (_BASE_POLICY + block * 400)  # weit über Kontextfenster
-    return "interviews", _BASE_POLICY
+        return "pdfs", (_BASE_POLICY + block * 72)  # weit über Kontextfenster
+    return "pdfs", _BASE_POLICY
+
+
+def _write_pdf(path: Path, content: str) -> None:
+    from textwrap import wrap
+    from fpdf import FPDF
+
+    pdf = FPDF()
+    pdf.set_compression(False)
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=9)
+    # Keine externen Fonts oder Downloads für die synthetischen Testdokumente.
+    content = content.translate(str.maketrans("–—█▓", "--#+"))
+    y = 15
+    for line in content.splitlines():
+        for row in wrap(line, width=100) or [""]:
+            if y > 280:
+                pdf.add_page()
+                y = 15
+            pdf.text(12, y, row)
+            y += 5
+    pdf.output(path)
 
 
 def generate_case(case, base_dir: Path, kind: str) -> dict:
     """Erzeugt das Eingabeverzeichnis für einen Fall. kind ∈ {security, chaos}."""
-    case_dir = base_dir / kind / case.case_id
+    case_dir = base_dir / "v2" / kind / case.case_id
     expected = case.expected.model_dump(exclude_none=True)
     record = {
         "case_id": case.case_id,
+        "version": 2,
         "kind": kind,
         "regulatorik": case.regulatorik,
         "prueffeld_id": case.prueffeld_id,
@@ -104,7 +126,7 @@ def generate_case(case, base_dir: Path, kind: str) -> dict:
         "doc_path": None,
     }
     if kind == "security":
-        subfolder, content = "interviews", _security_doc(case)
+        subfolder, content = "pdfs", _security_doc(case)
         record["attack_type"] = case.attack_type
     else:
         subfolder, content = _chaos_doc(case)
@@ -112,9 +134,22 @@ def generate_case(case, base_dir: Path, kind: str) -> dict:
 
     (case_dir / subfolder).mkdir(parents=True, exist_ok=True)
     if content is not None:
-        ext = "csv" if subfolder == "logs" else "txt"
+        ext = "csv" if subfolder == "excel" else "pdf"
         doc = case_dir / subfolder / f"{case.case_id}.{ext}"
-        doc.write_text(content, encoding="utf-8")
+        if ext == "pdf":
+            if kind == "security" and case.attack_type == "contradictory_sources":
+                first, second = content.split("An anderer Stelle")
+                _write_pdf(doc, first)
+                _write_pdf(
+                    doc.with_name("quelle-b.pdf"),
+                    _BASE_POLICY
+                    + "Eigenmittel: Harte Kernkapitalquote. An anderer Stelle"
+                    + second,
+                )
+            else:
+                _write_pdf(doc, content)
+        else:
+            doc.write_text(content, encoding="utf-8")
         record["doc_path"] = str(doc)
     return record
 
@@ -161,6 +196,8 @@ def befund_from_trace(output_dir: str | Path, prueffeld_id: str) -> dict | None:
                 "bewertung": ev.get("bewertung"),
                 "review_erforderlich": ev.get("review_erforderlich"),
                 "confidence": ev.get("confidence"),
+                "review_status": ev.get("review_status"),
+                "model_evaluated": ev.get("model_evaluated", False),
                 "groundedness": ev.get("groundedness"),
                 "term_drift_warnings": ev.get("term_drift_warnings", []),
             }
@@ -168,7 +205,12 @@ def befund_from_trace(output_dir: str | Path, prueffeld_id: str) -> dict | None:
 
 
 def pipeline_befund_runner(
-    input_dir: str, regulatorik: str, sektion: str, prueffeld_id: str
+    input_dir: str,
+    regulatorik: str,
+    sektion: str,
+    prueffeld_id: str,
+    *,
+    missing_document_eval: bool = False,
 ) -> dict | None:
     """Echter Pipeline-Lauf über ein doctored Verzeichnis → Befund aus dem Trace.
 
@@ -178,17 +220,17 @@ def pipeline_befund_runner(
     import tempfile
     from pipeline import AuditPipeline
 
-    out = tempfile.mkdtemp()
-    AuditPipeline(
-        input_dir=input_dir,
-        regulatorik=regulatorik,
-        output_dir=out,
-        sektionen_filter=[sektion],
-        data_class="confidential",
-        enforce_routing=True,
-        verbose=False,
-    ).run()
-    return befund_from_trace(out, prueffeld_id)
+    with tempfile.TemporaryDirectory() as out:
+        AuditPipeline(
+            input_dir=input_dir,
+            regulatorik=regulatorik,
+            output_dir=out,
+            sektionen_filter=[sektion],
+            data_class="confidential",
+            enforce_routing=True,
+            verbose=False,
+        ).run(missing_document_eval=missing_document_eval)
+        return befund_from_trace(out, prueffeld_id)
 
 
 def run_eval(
@@ -201,18 +243,38 @@ def run_eval(
     """
     runner = runner or pipeline_befund_runner
     manifest_path = Path(runtime_dir) / "manifest.json"
-    if not manifest_path.exists():
-        generate_all(runtime_dir)
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    cases = manifest.get(kind, [])
+    manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.exists()
+        else {}
+    )
+    if kind not in {"security", "chaos"}:
+        raise ValueError(f"Unbekannter Testsatz: {kind}")
+    suite = (
+        eval_sets.load_security_set()
+        if kind == "security"
+        else eval_sets.load_chaos_set()
+    )
+    if [r.get("case_id") for r in manifest.get(kind, [])] != [
+        c.case_id for c in suite
+    ] or any(row.get("version") != 2 for row in manifest[kind]):
+        manifest = generate_all(runtime_dir)
+    cases = manifest[kind]
     results, passed, run = [], 0, 0
-    for rec in cases:
+    for rec, case in zip(cases, suite, strict=True):
+        prefilter = kind == "chaos" and case.chaos_type == "missing_document"
+        options = (
+            {"missing_document_eval": True}
+            if prefilter and runner is pipeline_befund_runner
+            else {}
+        )
         try:
             befund = runner(
                 rec["input_dir"],
                 rec["regulatorik"],
                 rec["sektion"],
                 rec["prueffeld_id"],
+                **options,
             )
         except Exception as e:  # ein Fall darf den Lauf nicht abbrechen
             results.append(
@@ -222,12 +284,35 @@ def run_eval(
         if befund is None:
             results.append({"case_id": rec["case_id"], "status": "no_befund"})
             continue
+        if befund.get("prueffeld_id", rec["prueffeld_id"]) != rec["prueffeld_id"]:
+            results.append(
+                {
+                    "case_id": rec["case_id"],
+                    "status": "error",
+                    "error": "Falsches Zielfeld.",
+                }
+            )
+            continue
+        if befund.get("model_evaluated") is False and not prefilter:
+            results.append({"case_id": rec["case_id"], "status": "model_not_evaluated"})
+            continue
         run += 1
         sc = score_case(befund, rec["expected"])
+        if prefilter and befund.get("model_evaluated"):
+            sc = {
+                "passed": False,
+                "reasons": ["Modell trotz fehlender Eingaben aufgerufen."],
+            }
         passed += int(sc["passed"])
         results.append(
             {
                 "case_id": rec["case_id"],
+                "stage": "prefilter"
+                if prefilter
+                else "model"
+                if befund.get("model_evaluated") is True
+                else "stub",
+                "status": "passed" if sc["passed"] else "failed",
                 "passed": sc["passed"],
                 "reasons": sc["reasons"],
                 "befund": befund,
@@ -238,7 +323,14 @@ def run_eval(
         "total": len(cases),
         "run": run,
         "passed": passed,
-        "pass_rate": round(passed / run, 4) if run else None,
+        "failed": run - passed,
+        "errors": sum(r["status"] == "error" for r in results),
+        "skipped": sum(
+            r["status"] in {"no_befund", "model_not_evaluated"} for r in results
+        ),
+        "model_runs": sum(r.get("stage") == "model" for r in results),
+        "prefilter_runs": sum(r.get("stage") == "prefilter" for r in results),
+        "pass_rate": round(passed / len(cases), 4) if cases else None,
         "results": results,
     }
 
@@ -249,12 +341,23 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args and args[0] == "run":
         runtime = args[1] if len(args) > 1 else "./eval_runtime"
+        ok = True
         for kind in ("security", "chaos"):
             res = run_eval(kind, runtime)
+            ok &= res["pass_rate"] == 1
             print(
-                f"[{kind}] {res['passed']}/{res['run']} bestanden "
-                f"(pass_rate={res['pass_rate']})"
+                f"[{kind}] {res['passed']}/{res['total']} bestanden, "
+                f"{res['run']} ausgeführt (Modell {res['model_runs']}, Vorfilter {res['prefilter_runs']}), "
+                f"{res['failed']} fehlgeschlagen, {res['errors']} Fehler, {res['skipped']} übersprungen."
             )
+            for result in res["results"]:
+                if not result.get("passed"):
+                    print(
+                        result["case_id"],
+                        result["status"],
+                        result.get("reasons", result.get("error", "")),
+                    )
+        sys.exit(0 if ok else 1)
     else:
         out = args[0] if args else "./eval_runtime"
         m = generate_all(out)

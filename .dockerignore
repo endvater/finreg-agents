@@ -13,3 +13,15 @@ __pycache__/
 venv/
 reports/output/
 streamlit_tmp_docs/
+docs/
+**/.checkpoints/
+eval_runtime/
+*.env
+.env.*
+.coverage*
+secrets.yaml
+.streamlit/secrets.toml
+ingestion/pdfs/
+ingestion/excel/
+ingestion/screenshots/
+ingestion/logs/

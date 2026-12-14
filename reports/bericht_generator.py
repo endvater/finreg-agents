@@ -69,6 +69,39 @@ REGULATORIK_LABELS = {
         "WpHG/MaComp-Prüfung",
         ["WpHG", "MaComp", "MAR", "MiFID II"],
     ),
+    "amlr": (
+        "AMLR-Prüfungsbericht",
+        "Simulierte Prüfung gemäß EU-AML-Paket (AMLR (EU) 2024/1624, AMLD6, AMLA)",
+        "AMLR-Prüfung (EU-AML-Paket)",
+        [
+            "VO (EU) 2024/1624 (AMLR)",
+            "RL (EU) 2024/1640 (AMLD6)",
+            "VO (EU) 2024/1620 (AMLA)",
+        ],
+    ),
+    "micar": (
+        "MiCAR-Prüfungsbericht",
+        "Prüfung gemäß Markets in Crypto-Assets Regulation (MiCAR (EU) 2023/1114)",
+        "MiCAR-Prüfung",
+        ["VO (EU) 2023/1114 (MiCAR)", "VO (EU) 2023/1113 (Travel Rule)"],
+    ),
+    "macomp": (
+        "MaComp-Prüfungsbericht",
+        "Prüfung der WpHG-Compliance gemäß MaComp (BaFin-Rundschreiben 05/2018 WA)",
+        "MaComp-Prüfung",
+        ["MaComp 05/2018 (WA)", "§§ 63 ff., 80 WpHG", "DelVO (EU) 2017/565"],
+    ),
+    "kwg_crr": (
+        "KWG/CRR-Prüfungsbericht",
+        "Prüfung aufsichtsrechtlicher Eigenmittel/Governance gemäß KWG, CRR III und CRD VI",
+        "KWG/CRR-III-Prüfung",
+        [
+            "KWG",
+            "VO (EU) 575/2013 i.d.F. CRR III",
+            "RL 2013/36/EU (CRD VI)",
+            "InstitutsVergV",
+        ],
+    ),
 }
 
 
@@ -86,8 +119,8 @@ _PROV_EMOJI = {
     CorroborationStatus.UNVERIFIED: "❓",
 }
 _PROV_LABEL_MD = {
-    CorroborationStatus.CORROBORATED: "belegt (2+ Quellen)",
-    CorroborationStatus.SINGLE_SOURCED: "Einzelquelle",
+    CorroborationStatus.CORROBORATED: "Texttreffer in mehreren Dokumenten",
+    CorroborationStatus.SINGLE_SOURCED: "Texttreffer ohne zweite Quelle",
     CorroborationStatus.UNVERIFIED: "unbelegt",
 }
 _PROV_COLOR_HTML = {
@@ -107,6 +140,15 @@ def _esc_md(text: str) -> str:
     return str(text).replace("|", "\\|")
 
 
+_REVIEW_LABELS = {
+    "accepted": "zugestimmt",
+    "objected": "Einwände",
+    "skipped": "übersprungen",
+    "failed": "ausgefallen",
+    "not_requested": "nicht angefordert",
+}
+
+
 def _render_provenance_markdown(claim_provenance: list) -> list[str]:
     """Render a compact provenance table in Markdown."""
     if not claim_provenance:
@@ -120,6 +162,9 @@ def _render_provenance_markdown(claim_provenance: list) -> list[str]:
     for cp in claim_provenance:
         emoji = _PROV_EMOJI.get(cp.status, "❓")
         label = _PROV_LABEL_MD.get(cp.status, cp.status.value)
+        label += (
+            f" · Dokumente {len(cp.source_ids)}, Textstellen {len(cp.source_chunk_ids)}"
+        )
         claim_short = (
             cp.claim_text[:80] + "…" if len(cp.claim_text) > 80 else cp.claim_text
         )
@@ -138,6 +183,9 @@ def _render_provenance_html(claim_provenance: list) -> str:
     for cp in claim_provenance:
         emoji = _PROV_EMOJI.get(cp.status, "❓")
         label = _PROV_LABEL_MD.get(cp.status, cp.status.value)
+        label += (
+            f" · Dokumente {len(cp.source_ids)}, Textstellen {len(cp.source_chunk_ids)}"
+        )
         color = _PROV_COLOR_HTML.get(cp.status, "#7f8c8d")
         bg = _PROV_BG_HTML.get(cp.status, "#f2f3f4")
         claim_short = (
@@ -178,8 +226,10 @@ class BerichtGenerator:
         regulatorik: str = "gwg",
         model: str = "unbekannt",
         katalog_version: str = "unbekannt",
+        gate: dict | None = None,
     ):
         self.institution = institution
+        self.gate = gate or {"passed": False, "note": "Nicht bewertet"}
         self.pruefer = pruefer
         self.regulatorik = regulatorik
         self.model = model
@@ -209,7 +259,7 @@ class BerichtGenerator:
         verbose: bool = False,
     ) -> dict[str, str]:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         prefix = f"{self.regulatorik}_pruefbericht_{ts}"
 
         zusammenfassung = self._berechne_zusammenfassung(sektionsergebnisse)
@@ -265,7 +315,7 @@ class BerichtGenerator:
         total = len(alle_befunde)
         gewertet = max(0, total - len(strittig))
         unresolved = len(nicht_pruefbar) + len(strittig)
-        np_quote = unresolved / gewertet if gewertet else 1.0
+        np_quote = unresolved / total if total else 1.0
 
         # Confidence-Statistiken
         confidences = [b.confidence for b in alle_befunde]
@@ -282,7 +332,10 @@ class BerichtGenerator:
             gesamtbewertung = "MÄNGEL FESTGESTELLT"
             gesamtfarbe = "#e67e22"
         elif np_quote >= 0.3:
-            gesamtbewertung = "EINGESCHRÄNKT BELASTBAR – HOHER ANTEIL NICHT PRÜFBAR"
+            gesamtbewertung = "EINGESCHRÄNKT BELASTBAR – HOHER ANTEIL OFFENER BEFUNDE"
+            gesamtfarbe = "#f39c12"
+        elif unresolved or review_nötig:
+            gesamtbewertung = "MANUELLE PRÜFUNG AUSSTEHEND"
             gesamtfarbe = "#f39c12"
         elif teilkonform:
             gesamtbewertung = "TEILKONFORM – NACHBESSERUNG ERFORDERLICH"
@@ -301,7 +354,12 @@ class BerichtGenerator:
             "nicht_konform": bewertungs_zähler.get("nicht_konform", 0),
             "nicht_pruefbar": bewertungs_zähler.get("nicht_prüfbar", 0),
             "disputed": bewertungs_zähler.get("disputed", 0),
-            "nicht_pruefbar_quote": round(np_quote * 100, 1),
+            "nicht_pruefbar_quote": round(100 * len(nicht_pruefbar) / total, 1)
+            if total
+            else 0,
+            "disputed_quote": round(100 * len(strittig) / total, 1) if total else 0,
+            "offen_quote": round(100 * np_quote, 1) if total else 0,
+            "gate": self.gate,
             "review_erforderlich": len(review_nötig),
             "avg_confidence": round(avg_confidence, 3),
             "anzahl_mängel": len(mängel),
@@ -406,6 +464,8 @@ class BerichtGenerator:
                             "confidence_guards": b.confidence_guards,
                             "low_confidence_reasons": b.low_confidence_reasons,
                             "claim_list": b.claim_list,
+                            "review_status": b.review_status,
+                            "model_evaluated": b.model_evaluated,
                             "review_erforderlich": b.review_erforderlich,
                             "validierungshinweise": b.validierungshinweise,
                             "term_drift_warnings": getattr(
@@ -417,6 +477,7 @@ class BerichtGenerator:
                                     "claim_text": cp.claim_text,
                                     "status": cp.status.value,
                                     "source_chunk_ids": cp.source_chunk_ids,
+                                    "source_ids": cp.source_ids,
                                 }
                                 for cp in getattr(b, "claim_provenance", [])
                             ],
@@ -463,6 +524,8 @@ class BerichtGenerator:
             "",
             "---",
             "",
+            f"**Freigabeprüfung:** {z['gate']['note']}",
+            "",
             f"## Gesamtergebnis: {z['gesamtbewertung']}",
             "",
             "| Bewertung | Anzahl |",
@@ -471,7 +534,7 @@ class BerichtGenerator:
             f"| ⚠️ Teilkonform | {z['teilkonform']} |",
             f"| 🔴 Nicht konform | {z['nicht_konform']} |",
             f"| ❓ Nicht prüfbar | {z['nicht_pruefbar']} ({z['nicht_pruefbar_quote']}%) |",
-            f"| ⚖️ Strittig (disputed) | {z['disputed']} |",
+            f"| ⚖️ Strittig (disputed) | {z['disputed']} ({z['disputed_quote']}%) |",
             f"| **Gesamt** | **{z['total_prueffelder']}** |",
             f"| **Gewertet** | **{z['gewertete_prueffelder']}** |",
             f"| 🔍 Review erforderlich | {z['review_erforderlich']} |",
@@ -492,10 +555,10 @@ class BerichtGenerator:
             ]
 
         # Nicht-prüfbar-Warnung
-        if z["nicht_pruefbar_quote"] >= 30:
+        if z["offen_quote"] >= 30:
             lines += [
-                f"> ⚠️ **Hinweis:** {z['nicht_pruefbar_quote']}% der Prüffelder konnten nicht "
-                f"bewertet werden. Die Prüfungsergebnisse sind eingeschränkt belastbar.",
+                f"> ⚠️ **Hinweis:** {z['offen_quote']}% der Prüffelder sind strittig "
+                f"oder nicht prüfbar. Die Prüfungsergebnisse sind eingeschränkt belastbar.",
                 "",
             ]
 
@@ -546,6 +609,7 @@ class BerichtGenerator:
                     "",
                     f"**Bewertung:** {emoji} `{b.bewertung.value.upper()}`{conf_str}{review_str}  ",
                     f"**Schweregrad:** {b.schweregrad}  ",
+                    f"**Skeptikerprüfung** – {_REVIEW_LABELS.get(b.review_status, 'unbekannt')}  ",
                     f"**Confidence-Level:** `{b.confidence_level}`  ",
                     "",
                     f"{b.begruendung}",
@@ -666,7 +730,7 @@ class BerichtGenerator:
             parts.append(self._html_mangelkatalog(z))
         if z.get("disputed_findings"):
             parts.append(self._html_strittige_befunde(z))
-        if z["nicht_pruefbar_quote"] >= 30:
+        if z["offen_quote"] >= 30:
             parts.append(self._html_evidenz_warnung(z))
         parts.append(self._html_detailbefunde(sektionsergebnisse))
         parts.append(self._html_audit_trail(z))
@@ -787,6 +851,7 @@ class BerichtGenerator:
 
     def _html_zusammenfassung(self, z) -> str:
         return f"""
+<p><strong>Freigabeprüfung:</strong> {_esc(z["gate"]["note"])}</p>
 <div class="gesamtbewertung">Gesamtergebnis: {_esc(z["gesamtbewertung"])}</div>
 <div class="stats-grid">
   <div class="stat-card" style="background:#eafaf1;border-color:#a9dfbf">
@@ -800,7 +865,7 @@ class BerichtGenerator:
     <div class="stat-label">🔴 Nicht konform</div></div>
   <div class="stat-card" style="background:#f4ecf7;border-color:#e8daef">
     <div class="stat-number" style="color:#8e44ad">{z["disputed"]}</div>
-    <div class="stat-label">⚖️ Strittig</div></div>
+    <div class="stat-label">⚖️ Strittig ({z["disputed_quote"]}%)</div></div>
   <div class="stat-card" style="background:#f2f3f4;border-color:#d5d8dc">
     <div class="stat-number" style="color:#7f8c8d">{z["nicht_pruefbar"]}</div>
     <div class="stat-label">❓ Nicht prüfbar ({z["nicht_pruefbar_quote"]}%)</div></div>
@@ -827,7 +892,7 @@ class BerichtGenerator:
     def _html_evidenz_warnung(self, z) -> str:
         return f"""
 <div class="warning-box">
-  ⚠️ <strong>Evidenz-Warnung:</strong> {z["nicht_pruefbar_quote"]}% der Prüffelder konnten nicht bewertet werden.
+  ⚠️ <strong>Evidenz-Warnung:</strong> {z["offen_quote"]}% der Prüffelder sind strittig oder nicht prüfbar.
   Die Prüfungsergebnisse sind eingeschränkt belastbar. Bitte stellen Sie sicher, dass alle relevanten
   Dokumente im Prüfungskorpus enthalten sind.
 </div>
@@ -947,6 +1012,7 @@ class BerichtGenerator:
     <span class="badge" style="background:#f2f3f4;color:{sg_style["color"]}">
       {_esc(sg_style["label"])}</span>
     {conf_html}{review_html}
+    <small>Skeptikerprüfung – {_REVIEW_LABELS.get(b.review_status, "unbekannt")}</small>
   </div>
   <div class="befund-body">
     <div class="begruendung">{_esc(b.begruendung)}</div>

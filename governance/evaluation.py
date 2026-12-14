@@ -64,6 +64,10 @@ def load_golden(
     return GoldenDataset(**raw)
 
 
+def _valid_score(score):
+    return type(score) in (float, int) and 0 <= score <= 1
+
+
 def evaluate(actual_befunde: list[dict], golden: GoldenDataset) -> dict:
     """Vergleicht Lauf-Befunde (dicts) gegen das Golden Dataset.
 
@@ -86,10 +90,10 @@ def evaluate(actual_befunde: list[dict], golden: GoldenDataset) -> dict:
             continue
         matched += 1
         bew_ok = act.get("bewertung") == case.expected_bewertung
-        rev_ok = bool(act.get("review_erforderlich")) == case.expected_review
+        rev_ok = act.get("review_erforderlich") is case.expected_review
         gr = act.get("groundedness")
         gr_ok = (case.min_groundedness is None) or (
-            gr is not None and gr >= case.min_groundedness
+            _valid_score(gr) and gr >= case.min_groundedness
         )
         success += int(bew_ok)
         agree += int(rev_ok)
@@ -111,18 +115,31 @@ def evaluate(actual_befunde: list[dict], golden: GoldenDataset) -> dict:
             }
         )
 
-    denom = matched or 1
+    # Auch fehlende Referenzfälle zählen zum vereinbarten Prüfumfang.
+    denom = n
     overall_groundedness = [
         b.get("groundedness")
         for b in actual_befunde
-        if b.get("groundedness") is not None
+        if _valid_score(b.get("groundedness"))
     ]
-    schema_vals = [b.get("schema_valid") for b in actual_befunde if "schema_valid" in b]
+    schema_vals = [
+        b.get("schema_valid") is True
+        and isinstance(b.get("review_erforderlich"), bool)
+        and bool(b.get("prueffeld_id"))
+        for b in actual_befunde
+    ]
+    missing_evidence = sum(
+        not _valid_score(b.get("groundedness")) for b in actual_befunde
+    )
     return {
         "dataset_id": golden.dataset_id,
         "dataset_version": golden.version,
         "cases": n,
         "matched": matched,
+        "ambiguous": len(actual_befunde) != len(by_pf)
+        or n != len({c.prueffeld_id for c in golden.cases}),
+        "missing_evidence": missing_evidence,
+        "invalid_schema": schema_vals.count(False),
         "missing": n - matched,
         "task_success": round(success / denom, 4),
         "review_agreement": round(agree / denom, 4),
@@ -165,6 +182,12 @@ def release_gate(metrics: dict, thresholds: Optional[dict] = None) -> dict:
         )
         return passed
 
+    check("cases", metrics.get("cases"), ">=", 1)
+    check("missing", metrics.get("missing"), "<=", 0)
+    check("ambiguous", metrics.get("ambiguous"), "<=", 0)
+    check("missing_evidence", metrics.get("missing_evidence"), "<=", 0)
+    check("invalid_schema", metrics.get("invalid_schema"), "<=", 0)
+    check("groundedness_pass_rate", metrics.get("groundedness_pass_rate"), ">=", 1)
     check("task_success", metrics.get("task_success"), ">=", th["min_task_success"])
     check(
         "schema_compliance",
@@ -188,8 +211,7 @@ def release_gate(metrics: dict, thresholds: Optional[dict] = None) -> dict:
         th["max_high_risk_auto_close"],
     )
 
-    evaluated = [c for c in checks if c["passed"] is not None]
-    passed = all(c["passed"] for c in evaluated) if evaluated else False
+    passed = all(c["passed"] is True for c in checks)
     return {
         "passed": passed,
         "checks": checks,

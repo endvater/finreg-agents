@@ -15,7 +15,7 @@ OUTPUT_DIR="$SCRIPT_DIR/reports/output"
 INSTITUTION="Musterbank AG"
 REGULATORIK="gwg"
 SKEPTIKER="--skeptiker"
-MODEL="claude-sonnet-4-5-20250514"
+MODEL="${OLLAMA_MODEL:-llama3.3}"
 
 # Argumente auswerten
 while [[ $# -gt 0 ]]; do
@@ -57,6 +57,7 @@ python3 "$SCRIPT_DIR/pipeline.py" \
     --institution "$INSTITUTION" \
     --regulatorik "$REGULATORIK" \
     --output      "$OUTPUT_DIR" \
+    --provider    ollama \
     --model       "$MODEL" \
     $SKEPTIKER
 

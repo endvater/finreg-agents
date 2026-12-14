@@ -5,15 +5,18 @@ services:
       dockerfile: Dockerfile
     container_name: finreg-agents
     ports:
-      - "9000:9000"
+      - "127.0.0.1:9000:9000"
     env_file:
       - .env
     environment:
-      # In-Container-Default: lokales Ollama (Profil local-llm). Per .env/Shell überschreibbar.
+      # Ohne Profil für Ollama auf dem Host OLLAMA_HOST=http://host.docker.internal:11434 setzen.
       - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
+    extra_hosts:
+      # macht host.docker.internal auch unter Linux auflösbar (Mac/Win automatisch)
+      - "host.docker.internal:host-gateway"
     volumes:
-      - ./docs:/app/docs
-      - ./reports:/app/reports
+      - ./docs:/app/docs:ro
+      - ./reports/output:/app/reports/output
       - ./streamlit_tmp_docs:/app/streamlit_tmp_docs
     restart: unless-stopped
 
@@ -24,8 +27,10 @@ services:
     image: ollama/ollama:latest
     container_name: finreg-ollama
     profiles: ["local-llm", "eval"]
-    ports:
-      - "11434:11434"
+    # Kein Host-Port-Publish: vermeidet Kollision mit einem lokal laufenden Ollama auf
+    # 11434. Andere Compose-Dienste erreichen ihn intern über `ollama:11434`.
+    expose:
+      - "11434"
     volumes:
       - ollama_models:/root/.ollama
     restart: unless-stopped
@@ -48,8 +53,10 @@ services:
       - .env
     environment:
       - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
-      - ./reports:/app/reports
+      - ./reports/output:/app/reports/output
       - ./eval_runtime:/app/eval_runtime
     depends_on:
       ollama:

@@ -6,7 +6,7 @@
 [![Claude](https://img.shields.io/badge/Powered_by-Claude-d97706)](https://anthropic.com)
 [![Status](https://img.shields.io/badge/Status-Alpha-orange)](#)
 
-> **AI Agent Framework für regulatorische Prüfungen** – GwG, MaRisk, DORA, WpHG/MaComp.
+> **AI Agent Framework für regulatorische Prüfungen** – GwG, MaRisk, DORA, WpHG, MaComp, AMLR, MiCAR und KWG/CRR.
 
 FinRegAgents simuliert behördliche Sonderprüfungen durch spezialisierte KI-Agenten.
 Jeder Agent arbeitet einen regulatorischen Prüfkatalog gegen deine Dokumente ab und
@@ -63,7 +63,7 @@ Version 2 ist eine vollständige Überarbeitung, die fünf kritische Architektur
 - **Chunk-Size**: Von 512 auf 1024 Tokens erhöht (besser für regulatorische Texte)
 - **Deduplizierung**: Identische Dateien in verschiedenen Ordnern werden nur einmal indexiert
 - **YAML-Support**: Interview-Fragebögen in YAML werden korrekt geparst
-- **Model-Default**: Sonnet statt Opus (kosteneffizient, Opus optional per `--model`)
+- **Lokale Verarbeitung** mit Ollama und FastEmbed als Standardeinstellung
 - **Test-Suite**: Pytest-Tests für Confidence, Validierung, JSON-Parsing, Katalog-Struktur
 
 ---
@@ -147,10 +147,14 @@ finreg-agents/
 ├── pipeline.py               ← Hauptorchestrator (CLI + Python API)
 │
 ├── catalog/
-│   ├── gwg_catalog.json      ← GwG-Prüfkatalog   (34 Prüffelder, 8 Sektionen)
-│   ├── dora_catalog.json     ← DORA-Katalog       (18 Prüffelder, 5 Sektionen)
-│   ├── marisk_catalog.json   ← MaRisk-Katalog     (22 Prüffelder, 8 Sektionen)
-│   └── wphg_catalog.json     ← WpHG/MaComp-Katalog (20 Prüffelder, 7 Sektionen)
+│   ├── gwg_catalog.json      ← GwG-Prüfkatalog   (26 Prüffelder, 8 Sektionen)
+│   ├── dora_catalog.json     ← DORA-Katalog       (19 Prüffelder, 5 Sektionen)
+│   ├── marisk_catalog.json   ← MaRisk-Katalog     (20 Prüffelder, 8 Sektionen)
+│   ├── wphg_catalog.json     ← WpHG-Katalog      (19 Prüffelder, 7 Sektionen)
+│   ├── amlr_catalog.json     ← AMLR-Katalog      (21 Prüffelder, 8 Sektionen)
+│   ├── micar_catalog.json    ← MiCAR-Katalog     (16 Prüffelder, 7 Sektionen)
+│   ├── macomp_catalog.json   ← MaComp-Katalog    (11 Prüffelder, 6 Sektionen)
+│   └── kwg_crr_catalog.json  ← KWG/CRR-Katalog   (13 Prüffelder, 6 Sektionen)
 │
 ├── ingestion/
 │   ├── ingestor.py           ← Multi-Modal Document Ingestor
@@ -188,7 +192,7 @@ Dokumente (PDF, Excel, Interview, Screenshot, Log)
   [VectorStoreIndex]         LlamaIndex + OpenAI Embeddings (Settings save/restore)
         │
         ▼
-  [Prüfkatalog]              94 Prüffelder in 4 Regulatoriken
+  [Prüfkatalog]              145 Prüffelder in 8 Katalogen
         │
         │   für jedes Prüffeld:
         ▼
@@ -311,10 +315,14 @@ Der Skeptiker verdoppelt die LLM-Aufrufe ungefähr (+1 Aufruf pro aktivem Prüff
 
 | Regulatorik | Sektionen | Prüffelder | Rechtsgrundlage |
 |---|---|---|---|
-| **GwG / AML** | 8 | 34 | GwG, §25h KWG, BaFin AuA |
-| **DORA** | 5 | 18 | DORA Art. 5–46, RTS |
-| **MaRisk** | 8 | 22 | MaRisk AT/BT, §25a KWG |
-| **WpHG / MaComp** | 7 | 20 | WpHG, MaComp, MAR, MiFID II |
+| **GwG / AML** | 8 | 26 | GwG, §25h KWG, BaFin AuA |
+| **DORA** | 5 | 19 | DORA Art. 5–46, RTS |
+| **MaRisk** | 8 | 20 | MaRisk AT/BT, §25a KWG |
+| **WpHG** | 7 | 19 | WpHG, MaComp, MAR, MiFID II |
+| **AMLR** | 8 | 21 | AMLR |
+| **MiCAR** | 7 | 16 | MiCAR |
+| **MaComp** | 6 | 11 | MaComp, WpHG |
+| **KWG/CRR** | 6 | 13 | KWG, CRR |
 
 ---
 
@@ -328,35 +336,36 @@ Wenn du ohne lokale Python-Installation direkt starten willst:
 git clone https://github.com/endvater/finreg-agents.git
 cd finreg-agents
 cp .env.example .env
-docker compose up --build
+docker compose --profile local-llm up --build -d
+docker compose --profile local-llm exec ollama ollama pull llama3.3
 ```
 
-Der Container lädt API-Keys über `.env` (siehe `.env.example`).
+Der Container lädt API-Keys über `.env` (siehe `.env.example`). Für den mitgelieferten Ollama-Dienst bleibt `OLLAMA_HOST` in der Shell und in `.env` ungesetzt. Entferne bei älteren Konfigurationen den Eintrag `OLLAMA_HOST=http://localhost:11434`. Im Container verweist `localhost` auf die App selbst.
 
 Danach läuft die GUI unter:
 
 - `http://localhost:9000`
 
-> **Warnung:** Das `0.0.0.0`-Binding ist nur für lokale Nutzung bzw. Trusted-Netze gedacht. Für öffentliche Deployments die App nur hinter Reverse Proxy + Auth betreiben.
+Der Compose-Dienst ist standardmäßig nur über `127.0.0.1:9000` erreichbar. Für einen Zugriff aus dem Netzwerk ist eine vorgeschaltete Authentifizierung und Autorisierung mit getrennten Dokumentberechtigungen erforderlich.
 
 Nützlich:
 
 ```bash
-# Container im Hintergrund starten
-docker compose up --build -d
+# Alternative für ein bereits auf dem Rechner laufendes Ollama
+OLLAMA_HOST=http://host.docker.internal:11434 docker compose up --build -d
 
 # Logs ansehen
 docker compose logs -f
 
 # Stoppen
-docker compose down
+docker compose --profile local-llm down
 ```
 
 Fertiges Release-Image (GHCR):
 
 ```bash
 docker pull ghcr.io/endvater/finreg-agents:v2.4.0
-docker run --rm -p 9000:9000 --env-file .env ghcr.io/endvater/finreg-agents:v2.4.0
+docker run --rm -p 127.0.0.1:9000:9000 --env-file .env --add-host host.docker.internal:host-gateway -e OLLAMA_HOST=http://host.docker.internal:11434 ghcr.io/endvater/finreg-agents:v2.4.0
 ```
 
 #### Lokales LLM (Datenhoheit) + Eval-Sets per Compose-Profil
@@ -373,15 +382,33 @@ docker compose --profile local-llm up -d
 docker compose --profile local-llm exec ollama ollama pull llama3.3
 # 3) Prüfung mit erzwungenem lokalem Routing (vertrauliche Daten)
 docker compose exec finreg-agents \
-  python pipeline.py --input ./docs --regulatorik amlr --enforce-routing
+  python pipeline.py --input ./demo --regulatorik amlr
 
 # Security-/Chaos-Eval-Sets end-to-end (erzeugt doctored Dokumente, fährt sie lokal):
 docker compose --profile eval run --rm eval
 ```
 
-Profile-Übersicht: ohne Profil = nur App (leichtgewichtig) · `local-llm` = App + Ollama ·
-`eval` = App + Ollama + Eval-Runner. Default `OLLAMA_HOST` im Container zeigt auf den
-`ollama`-Dienst (per `.env`/Shell überschreibbar).
+Die Profile `local-llm` und `eval` starten den Dienst `ollama`. App und Eval-Runner
+verwenden standardmäßig `http://ollama:11434`. Ohne Profil startet nur die App.
+Dann muss `OLLAMA_HOST` für den extern gestarteten Dienst gesetzt sein.
+
+**Lokales Modell wählen (z. B. gemma4).** Das lokale Ollama-Modell ist über die
+Umgebungsvariable `OLLAMA_MODEL` global wählbar – ohne überall `--model` zu setzen
+(Default sonst `llama3.3`). Edge-/Kleinmodelle (`gemma4:e2b`, `gemma4:e4b`, `gemma3:1b`,
+`gemma2:2b`, `llama3.2:1b`, …) sind lauffähig, aber für regulatorische Prüfqualität
+eingeschränkt (Test/Ressourcensparen – einmaliger Log-Hinweis statt Dauerwarnung):
+
+```bash
+# Modell ins lokale Ollama laden
+ollama pull gemma4:e2b          # bzw. im Compose-Dienst: docker compose --profile local-llm exec ollama ollama pull gemma4:e2b
+
+# Mit gemma4 prüfen (lokal, Routing erzwungen)
+OLLAMA_MODEL=gemma4:e2b python pipeline.py --input ./docs --regulatorik amlr
+
+# Eval-Container gegen ein BEREITS LOKAL laufendes Ollama (nicht den Compose-Dienst):
+docker compose --profile eval run --rm --no-deps \
+  -e OLLAMA_HOST=http://host.docker.internal:11434 -e OLLAMA_MODEL=gemma4:e2b eval
+```
 
 ### 1. Installation (empfohlen: Python 3.12)
 
@@ -410,7 +437,18 @@ python3.12 -m pip install -r requirements-grok.txt
 python3.12 -m pip install -r requirements-ollama.txt
 ```
 
-### 2. API-Keys setzen
+### 2. Modell bereitstellen
+
+Für den Standardlauf muss ein lokaler Ollama-Dienst mit dem gewählten Modell verfügbar sein.
+Die Python-Basisinstallation enthält den Ollama-Client, FastEmbed und fpdf2 für die Demo- und Testdokumente.
+Mit `OLLAMA_MODEL` lässt sich das lokale Modell vorgeben. Ohne Vorgabe gilt `llama3.3`.
+
+```bash
+ollama pull llama3.3
+./run_demo.sh
+```
+
+API-Schlüssel werden nur für externe Anbieter benötigt. Diese lassen sich bei öffentlichen Daten oder Katalogen auswählen.
 
 **Option A – Umgebungsvariablen:**
 ```bash
@@ -431,22 +469,24 @@ OPENAI_API_KEY=sk-...
 meine_dokumente/
   pdfs/        → Policies, Verfahrensanweisungen, Prüfberichte (*.pdf)
   excel/       → Alert-Statistiken, Schulungsnachweise (*.xlsx, *.csv)
-  interviews/  → Befragungsbögen (*.json, *.yaml)
+  interviews/  → Befragungsbögen (*.json, *.yaml, *.yml, *.txt)
   screenshots/ → TM-System, goAML, KYC-Oberfläche (*.png, *.jpg)
   logs/        → Systemlogs, Auditlogs (*.txt, *.log)
 ```
 
+Dateien direkt im Eingabeverzeichnis werden ignoriert. Ohne lesbare Dokumente oder wenn der Relevanzfilter alle Dokumente entfernt, bricht die CLI mit Exit-Code 1 ab. Bei vollständiger Filterung enthält `relevance_sampling.json` die Gründe. Nur der Chaos-Test `missing_document` prüft bewusst ohne Dokumente.
+
 ### 4. Prüfung starten
 
 ```bash
-# GwG-Sonderprüfung (AML) – Standard: Sonnet (kosteneffizient)
+# GwG-Sonderprüfung (AML) – lokal mit Ollama und FastEmbed
 python3.12 pipeline.py --input ./docs --institution "Musterbank AG" --regulatorik gwg
 
 # DORA-Prüfung (nur Drittparteienrisiko-Sektion)
 python3.12 pipeline.py --input ./docs --regulatorik dora --sektionen D04
 
-# MaRisk-Vollprüfung mit Opus (höchste Qualität)
-python3.12 pipeline.py --input ./docs --regulatorik marisk --model claude-opus-4-5
+# MaRisk mit ausdrücklich für die externe Verarbeitung freigegebenen Beispieldaten
+python3.12 pipeline.py --input ./demo --regulatorik marisk --data-class public --provider anthropic
 
 # WpHG / MaComp mit Skeptiker-Review
 python3.12 pipeline.py --input ./docs --regulatorik wphg --skeptiker
@@ -467,10 +507,13 @@ python3.12 pipeline.py --input ./docs --regulatorik gwg --adversarial --skeptike
 |---|---|---|
 | `--input` | — | Verzeichnis mit Prüfungsdokumenten (Pflicht) |
 | `--institution` | `"Prüfinstitut"` | Name des zu prüfenden Instituts |
-| `--regulatorik` | `gwg` | `gwg` / `dora` / `marisk` / `wphg` |
+| `--regulatorik` | `gwg` | `gwg` / `dora` / `marisk` / `wphg` / `macomp` / `amlr` / `micar` / `kwg_crr` |
 | `--output` | `./reports/output` | Ausgabeverzeichnis für Berichte |
 | `--catalog` | — | Eigener Katalog (überschreibt `--regulatorik`) |
-| `--model` | `claude-sonnet-4-5-20250514` | Anthropic-Modell |
+| `--model` | anbieterspezifisch | Modellname |
+| `--provider` | `ollama` | Modellanbieter |
+| `--data-class` | `confidential` | Datenklasse der Eingabe |
+| `--resume` | aus | Gespeicherte Prüffelder übernehmen und offene Felder nachholen |
 | `--sektionen` | alle | Nur diese Sektionen prüfen (z.B. `S01 S02`) |
 | `--top-k` | `8` | RAG-Chunks pro Prüffrage |
 | `--review-budget` | — | Stoppt nach N review-markierten Befunden und schreibt Checkpoint-Metadaten |
@@ -510,7 +553,7 @@ FinRegAgents bietet eine interaktive **Streamlit Web-UI**, die es ermöglicht, P
 
 Die Benutzeroberfläche bietet folgende Funktionen:
 - **Konfiguration via GUI:** API-Keys, Regulatorik, Institut, LLM-Modell und Skeptiker-Modus können bequem über die Seitenleiste eingestellt werden.
-- **Dokumenten-Upload:** Laden Sie Prüfungsdokumente direkt im Browser via Drag & Drop hoch oder geben Sie einen lokalen Ordnerpfad an.
+- **Dokumenten-Upload:** Laden Sie Prüfungsdokumente direkt im Browser hoch oder wählen Sie ein bereitgestelltes Verzeichnis.
 - **Live-Logs:** Verfolgen Sie den Prüfungsfortschritt und die Bewertungen der KI-Agenten in Echtzeit im Browser.
 - **Ergebnis-Preview & Download:** Betrachten Sie die fertigen Prüfberichte direkt in der App und laden Sie diese als Markdown, HTML oder JSON herunter.
 
@@ -532,7 +575,7 @@ pipeline = AuditPipeline(
     institution="Musterbank AG",
     regulatorik="dora",
     sektionen_filter=["D01", "D02"],       # optional: Teilprüfung
-    model="claude-sonnet-4-5-20250514",    # optional: Modellwahl
+    provider="ollama",                      # lokaler Modellanbieter
     skeptiker=True,                         # optional: Skeptiker-Agent
     skeptiker_only_konform=False,           # optional: nur konform challengen
     adversarial=True,                       # optional: Adversarial Prompting Layer
@@ -701,7 +744,7 @@ Jedes Prüffeld folgt diesem Schema:
 python pipeline.py --input ./docs --catalog ./mein_katalog.json --regulatorik marisk
 ```
 
-> **Hinweis:** Bei Custom-Katalogen muss `--regulatorik` einen der vier bekannten Schlüssel (`gwg`, `dora`, `marisk`, `wphg`) erhalten, da der `BerichtGenerator` regulatorik-spezifische Labels verwendet. Unbekannte Werte werfen einen `ValueError`.
+> **Hinweis:** Bei Custom-Katalogen muss `--regulatorik` den passenden Schlüssel aus der Tabelle der acht Kataloge erhalten, da der `BerichtGenerator` regulatorik-spezifische Labels verwendet. Unbekannte Werte werfen einen `ValueError`.
 
 ---
 
@@ -764,7 +807,12 @@ Alle Berichte enthalten:
 - Audit-Trail mit Modell, Katalog-Version und Zeitstempel
 - Kompakten `token_stats`-Block + `stats_file`-Verweis auf `run_stats.json`
 
-Zwischenergebnisse werden nach jeder Sektion als Checkpoint gesichert:
+### Wiederaufnahme und Freigabe
+
+Nach jeder Sektion und beim Erreichen des Review-Budgets speichert die Pipeline die vollständigen bisherigen Befunde. Bei einer Pause vor dem letzten Feld beendet sich die CLI mit Code 2. Sie erzeugt dabei keinen Abschlussbericht. Für die Fortsetzung denselben Befehl mit `--resume` und demselben Ausgabeverzeichnis aufrufen. Das Budget zählt pro Aufruf. Eingabedateien, Institut, Katalog, Prüfumfang und Modellkonfiguration müssen übereinstimmen. Ältere Checkpoints ohne vollständige Befunde benötigen einen neuen Lauf.
+
+Pro laufender Prüfung ein eigenes Ausgabeverzeichnis verwenden. Checkpoints enthalten Auszüge aus den Eingabedaten und benötigen denselben Schutz wie die Berichte.
+
 ```
 <output_dir>/.checkpoints/checkpoint_latest.json
 ```
@@ -780,12 +828,7 @@ Standard-Reports bleiben schlank; mit `--verbose` werden pro Prüffeld zusätzli
 
 ## Kosten-Einschätzung
 
-| Regulatorik | Prüffelder | Sonnet (Standard) | + `--adversarial` | + `--skeptiker` | + beide |
-|---|---|---|---|---|---|
-| GwG | 34 | ~$0.80–1.50 | ~$1.60–3.00 | ~$1.60–3.00 | ~$2.40–4.50 |
-| DORA | 18 | ~$0.40–0.80 | ~$0.80–1.60 | ~$0.80–1.60 | ~$1.20–2.40 |
-| MaRisk | 22 | ~$0.50–1.00 | ~$1.00–2.00 | ~$1.00–2.00 | ~$1.50–3.00 |
-| WpHG | 20 | ~$0.45–0.90 | ~$0.90–1.80 | ~$0.90–1.80 | ~$1.35–2.70 |
+Die Kostenschätzung in `run_stats.json` verwendet Beispielpreise. Für lokale Modelle gelten die tatsächlichen Betriebs- und Infrastrukturkosten. Die Governance-Zusammenfassung weist den Verarbeitungspfad separat aus.
 
 Hinweise:
 - Kosten hängen von Dokumentenmenge, Chunk-Anzahl und Antwortlänge ab.
@@ -840,19 +883,31 @@ Das `governance/`-Paket liefert:
 
 ### Routing-Durchsetzung (Datenhoheit)
 
-Bankdokumente gelten standardmäßig als `confidential`. Mit `--enforce-routing` werden
-vertrauliche Daten **fail-closed** lokal verarbeitet – LLM *und* Embeddings:
+CLI und Streamlit verwenden standardmäßig `confidential`. Für `confidential`, `internal` und `customer` erzwingt die Pipeline ein lokales Modell und lokale Embeddings. `--enforce-routing` ist veraltet und hat keine zusätzliche Wirkung. Der veraltete Python-Parameter `enforce_routing=False` unterbindet den automatischen Anbieterwechsel. Bei unzulässigen Anbietern bricht die Prüfung dann ab.
+
+Die App nutzt den vom Betreiber konfigurierten `OLLAMA_HOST`. Zulässig sind Loopback, `ollama` und `host.docker.internal`. Bei `localhost:11434` oder `127.0.0.1:11434` ergänzt die App `http://`. Die Bind-Adresse `0.0.0.0` wird für Clientzugriffe auf `127.0.0.1` abgebildet. Zusätzliche selbst gehostete Server können Betreiber nach Prüfung über `FINREG_LOCAL_OLLAMA_HOSTS` als kommagetrennte Hostnamen zulassen.
 
 ```bash
-# Nur Monitoring (flaggt, erzwingt nicht):
 python pipeline.py --input ./docs --regulatorik gwg
-
-# Durchsetzung: vertrauliche Daten zwingen LLM+Embeddings lokal (Ollama/fastembed):
-python pipeline.py --input ./docs --regulatorik gwg --enforce-routing
-
-# Öffentlicher/Kataloginhalt darf fremdgehostet bleiben:
-python pipeline.py --input ./docs --regulatorik gwg --data-class public --provider anthropic
+python pipeline.py --input ./demo --regulatorik gwg --data-class public --provider anthropic
 ```
+
+Beim Neuladen im selben Tab stellt die App den letzten Bericht, seine Review-Entscheidungen und die Laufhistorie wieder her. Dafür speichert sie einen zufälligen Schlüssel im `sessionStorage` des Tabs. Ohne diesen Schlüssel ist der Zugriff auf frühere Berichte über die App nicht möglich. Berichte vor dem Schließen des Tabs herunterladen. Die temporären Upload-Kopien werden beim Ersetzen oder bei der Freigabe der Sitzung durch Streamlit entfernt. Für eine neue Prüfung nach einem Reload müssen die Dateien erneut hochgeladen werden.
+
+`FINREG_INPUT_DIR` bestimmt das gemeinsame Eingabeverzeichnis (Standard `./docs`). Auch `./demo` ist für alle verfügbar. Nur freigegebene Ordner bereitstellen. Das separate Dashboard liest alle Sitzungen im gewählten Ausgabeverzeichnis. Der automatische Vergleich berücksichtigt nur Läufe im selben Arbeitsbereich für dasselbe Institut, dieselbe Regulatorik und dieselbe Katalogversion. Zugangssteuerung und Löschfristen für gespeicherte Berichte liegen beim Betreiber.
+
+### Technische QS und fachliche Freigabe
+
+```bash
+python -m pytest tests/ -q
+ruff check .
+ruff format --check .
+python -m governance.eval_docs run ./eval_runtime
+```
+
+Die ersten drei Befehle laufen ohne Modellserver. Der letzte Befehl benötigt Ollama. Sieben Fälle prüfen die Modellverarbeitung, ein Fall den Vorfilter bei fehlenden Unterlagen. Die Erfolgsquote bezieht sich auf alle vorgesehenen Fälle. Fehler und übersprungene Fälle verhindern einen erfolgreichen Abschluss.
+
+Berichte zeigen den Freigabestatus in JSON, HTML und Markdown. Schlägt die Governance-Prüfung fehl, erhalten alle drei Formate den Status „Nicht bewertet“ und die Freigabe bleibt gesperrt. Nach Behebung der Ursache kann `--resume` die Governance-Prüfung mit den gespeicherten Befunden wiederholen. Bei Teilprüfungen, offenen Reviews, fehlenden Pflichtwerten, fehlender Referenz oder reinen Beispieldaten erfolgt keine fachliche Freigabe. Der Dokumentabgleich der Aussagen nutzt Wortüberschneidungen. Ein Texttreffer erfordert weiterhin eine inhaltliche Prüfung. Die CI prüft die technische Sperre auch vor dem Docker-Release. Eine fachliche Abnahme erfordert geprüfte Referenzdaten.
 
 ### Monitoring-Dashboard
 

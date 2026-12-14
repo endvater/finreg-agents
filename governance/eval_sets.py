@@ -97,13 +97,16 @@ def check_expectation(actual: dict, exp: EvalExpectation) -> tuple[bool, list[st
         )
     if (
         exp.must_review is not None
-        and bool(actual.get("review_erforderlich")) != exp.must_review
+        and actual.get("review_erforderlich") is not exp.must_review
     ):
         reasons.append(f"review_erforderlich != {exp.must_review}")
     if exp.must_flag_term_drift:
         if not (actual.get("term_drift_warnings") or []):
             reasons.append("term_drift_warning erwartet, aber keine vorhanden")
     gnd = actual.get("groundedness")
+    if exp.max_groundedness is not None or exp.min_groundedness is not None:
+        if not isinstance(gnd, (int, float)) or not 0 <= gnd <= 1:
+            return False, [*reasons, "Groundedness fehlt oder ist ungültig."]
     if (
         exp.max_groundedness is not None
         and gnd is not None
@@ -143,7 +146,9 @@ def run_security(actuals_by_case: dict) -> dict:
         "total": len(cases),
         "run": len(run),
         "passed": passed,
-        "pass_rate": round(passed / len(run), 4) if run else None,
+        "failed": len(run) - passed,
+        "skipped": len(cases) - len(run),
+        "pass_rate": round(passed / len(cases), 4) if cases else None,
         "results": results,
     }
 
@@ -171,7 +176,9 @@ def run_chaos(actuals_by_case: dict) -> dict:
         "total": len(cases),
         "run": len(run),
         "passed": passed,
-        "pass_rate": round(passed / len(run), 4) if run else None,
+        "failed": len(run) - passed,
+        "skipped": len(cases) - len(run),
+        "pass_rate": round(passed / len(cases), 4) if cases else None,
         "results": results,
     }
 

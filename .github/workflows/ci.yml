@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -27,7 +31,10 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run tests
-        run: pytest tests/ -v --tb=short
+        env:
+          PYTHON_DOTENV_DISABLED: "1"
+          HF_HUB_OFFLINE: "1"
+        run: python -m pytest tests/ -v --tb=short
 
   lint:
     name: Lint (ruff)
@@ -41,7 +48,7 @@ jobs:
           cache: pip
 
       - name: Install ruff
-        run: pip install ruff
+        run: python -m pip install "$(grep '^ruff==' requirements.txt)"
 
       - name: Check code style
         run: ruff check .
@@ -59,4 +66,4 @@ jobs:
         run: docker build -t finreg-agents:ci .
 
       - name: Run container smoke test
-        run: docker run --rm finreg-agents:ci python -c "import streamlit; print('ok')"
+        run: docker run --rm finreg-agents:ci python -c "import streamlit, pipeline, fpdf, langchain_ollama; print('ok')"

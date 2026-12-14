@@ -13,6 +13,10 @@ import re
 # ------------------------------------------------------------------ #
 
 TERM_PATTERNS: dict[str, list[str]] = {
+    "amlr": ["AMLR", "AMLA", "AMLD", "Sorgfaltspflicht", "Geldwäsche"],
+    "micar": ["MiCAR", "Krypto", "CASP", "Verwahrung"],
+    "macomp": ["MaComp", "WpHG", "MiFID", "Anlageberatung"],
+    "kwg_crr": ["KWG", "CRR", "CRD", "Eigenmittel", "Liquidität"],
     "gwg": [
         r"§\s*\d+[a-z]?\s+GwG",
         r"\bGwG\b",

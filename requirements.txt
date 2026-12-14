@@ -3,7 +3,7 @@
 # Empfohlene Runtime: Python 3.12
 # (3.13 kann bei einzelnen Embedding-Backends zu Inkompatibilitäten führen)
 #
-# Basis-Installation (Anthropic + lokale Embeddings, kein OpenAI-Key nötig):
+# Basis-Installation (Ollama, Anthropic, lokale Embeddings, Demo und Eval):
 #   pip install -r requirements.txt
 #
 # Optionale Provider-Extras:
@@ -22,7 +22,8 @@ llama-index-readers-file>=0.2.0
 # ── LangChain Core ────────────────────────────────────────────────────
 langchain-core>=0.3.0
 
-# ── Anthropic (Standard-Provider) ────────────────────────────────────
+# ── Lokales LLM und optionaler Cloud-Anbieter ────────────────────────
+langchain-ollama>=0.2.0
 langchain-anthropic>=0.3.0
 
 # ── Lokale Embeddings (Fallback, kein API-Key nötig) ─────────────────
@@ -31,6 +32,7 @@ fastembed>=0.3.0,<0.8.0  # 0.8.0+ nicht verfügbar für Python 3.12
 
 # ── Dokumenten-Verarbeitung ───────────────────────────────────────────
 pypdf>=4.0.0
+fpdf2==2.8.5  # synthetische Demo- und Evaluationsdokumente
 pandas>=2.0.0
 openpyxl>=3.1.0
 
@@ -47,5 +49,5 @@ pydantic>=2.0  # Schema-as-Contract / Governance-Verträge (governance/)
 
 # ── Testing & Linting ─────────────────────────────────────────────────
 pytest>=8.0.0
-ruff>=0.4.0
-streamlit>=1.30.0
+ruff==0.15.5
+streamlit>=1.51.0  # Tab-Speicher über st.components.v2

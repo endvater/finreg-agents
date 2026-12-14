@@ -1,20 +1,20 @@
 """
 FinRegAgents – Multi-Regulatorik Audit-Pipeline (v2)
-Unterstützte Regulatorik: GwG, DORA, MaRisk, WpHG/MaComp
+Unterstützte Regulatorik: GwG, DORA, MaRisk, WpHG, MaComp, MiCAR, AMLR, KWG/CRR
 
 Änderungen gegenüber v1:
   - Kein globaler LlamaIndex-State (Settings) mehr → index-lokale Konfiguration
   - Checkpoint-Mechanismus: Zwischenergebnisse werden nach jeder Sektion gesichert
   - Keine Mutation des Katalog-Dicts
   - Dynamische Regulatorik-Labels im Report
-  - Model-Default auf Sonnet (kosteneffizient), Opus optional
+  - CLI-Standard Ollama mit lokaler Verarbeitung für vertrauliche Dokumente
   - Retry-Logik bei API-Fehlern
 
 Verwendung CLI:
     python pipeline.py --input ./docs --institution "Musterbank AG" --regulatorik gwg
     python pipeline.py --input ./docs --regulatorik dora
     python pipeline.py --input ./docs --regulatorik marisk --sektionen M01 M06
-    python pipeline.py --input ./docs --regulatorik wphg --model claude-opus-4-5
+    python pipeline.py --input ./docs --regulatorik wphg --data-class public --provider anthropic --model claude-opus-4-5
 
 Oder als Python-Modul:
     from pipeline import AuditPipeline
@@ -23,26 +23,44 @@ Oder als Python-Modul:
 """
 
 import argparse
+import hashlib
 import json
 import logging
+import os
 import random
 import sys
 import time
+import warnings
+from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
-from llama_index.core import VectorStoreIndex, Settings
+from llama_index.core import VectorStoreIndex
+from llama_index.core.node_parser import SentenceSplitter
+from governance import checkpoint
+from agents.pruef_agent import (
+    validate_context,
+    Befund,
+    Bewertung,
+    SYSTEM_PROMPTS,
+    ADVERSARIAL_SYSTEM_PROMPTS,
+    SYSTEM_PROMPT_TEMPLATE,
+    ADVERSARIAL_PROMPT_TEMPLATE,
+)
 
 from ingestion.ingestor import GwGIngestor
 from ingestion.relevance_classifier import EvidenceRelevanceClassifier
 from agents.pruef_agent import PrueferAgent, Sektionsergebnis, SEKTION_REVIEW_ESCALATION
-from agents.skeptiker_agent import SkeptikerAgent, merge_befund_skeptiker
+from agents.skeptiker_agent import (
+    SkeptikerAgent,
+    merge_befund_skeptiker,
+    SKEPTIKER_SYSTEM_PROMPT,
+)
 from agents.llm_factory import list_providers, default_model
 from agents.embedding_factory import (
     build_embedding,
     list_embedding_providers,
-    default_embedding_model,
 )
 from reports.bericht_generator import BerichtGenerator
 
@@ -54,7 +72,7 @@ from governance import monitoring as gov_monitoring
 from governance import evaluation as gov_eval
 from governance.schemas import validate_befund
 
-load_dotenv(override=True)
+load_dotenv()
 logger = logging.getLogger(__name__)
 
 
@@ -96,6 +114,11 @@ KATALOG_LABELS = {
 # ------------------------------------------------------------------ #
 # Pipeline
 # ------------------------------------------------------------------ #
+def _index_node_id(position, document):
+    # Der Vektorindex nutzt die ID zur Auflösung identischer Ähnlichkeitswerte.
+    return f"{document.node_id}-{position}"
+
+
 class AuditPipeline:
     """
     Multi-Regulatorik Audit-Pipeline mit Confidence-Scoring und Validierung.
@@ -125,18 +148,25 @@ class AuditPipeline:
         resume: bool = False,
         local_embeddings: bool = False,
         data_class: str = "confidential",
-        enforce_routing: bool = False,
+        enforce_routing: bool = True,
+        api_key: str | None = None,
     ):
         self.input_dir = input_dir
+        self._api_key = api_key
         self.institution = institution
         self.regulatorik = regulatorik
         self.output_dir = output_dir
         self.provider = provider
         self.model = model or default_model(provider)
-        # Datenklasse + Routing-Durchsetzung (Block J-bis). data_class beschreibt die
-        # Sensitivität der ingestierten Dokumente; enforce_routing=True zwingt bei
-        # vertraulichen Daten LLM UND Embeddings auf den lokalen Pfad (fail-closed).
+        # Die Datenklasse ist verbindlich, auch für Aufrufer der früheren API.
         self.data_class = data_class
+        if not enforce_routing:
+            warnings.warn(
+                "enforce_routing=False ist veraltet. Vertrauliche Daten erfordern "
+                "lokale Verarbeitung. Unzulässige Provider führen zum Abbruch.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.enforce_routing = enforce_routing
         self._configured_provider = self.provider
         self._configured_embedding = embedding_provider
@@ -146,7 +176,7 @@ class AuditPipeline:
         # --local-embeddings erzwingt FastEmbed, sofern kein expliziter Provider gesetzt ist.
         if self.local_embeddings and embedding_provider is None:
             embedding_provider = "fastembed"
-        self.embedding_provider = embedding_provider  # None → Auto-Detect in factory
+        self.embedding_provider = embedding_provider or "fastembed"
         self.embedding_model = embedding_model  # None → Provider-Default in factory
         self.sektionen_filter = sektionen_filter
         self.top_k = top_k
@@ -158,15 +188,7 @@ class AuditPipeline:
         self.evidence_relevance_filter = evidence_relevance_filter
         self.skeptiker = skeptiker
         self.skeptiker_only_konform = skeptiker_only_konform
-        self.run_token_stats = {
-            "version": "1.0",
-            "gesamt": {"input": 0, "output": 0, "total": 0},
-            "nach_agent": {
-                "pruefer": {"input": 0, "output": 0, "total": 0},
-                "skeptiker": {"input": 0, "output": 0, "total": 0},
-            },
-            "details": [],
-        }
+        self._reset_stats()
         self.adversarial = adversarial
         self.use_relevance_filter = use_relevance_filter
         self.resume = resume
@@ -183,29 +205,36 @@ class AuditPipeline:
                 f"Verfügbar: {list(KATALOG_REGISTRY.keys())}"
             )
 
+    def _reset_stats(self):
+        self.run_token_stats = {
+            "audit_id": uuid4().hex,
+            "version": "1.0",
+            "gesamt": {"input": 0, "output": 0, "total": 0},
+            "nach_agent": {
+                "pruefer": {"input": 0, "output": 0, "total": 0},
+                "skeptiker": {"input": 0, "output": 0, "total": 0},
+            },
+            "details": [],
+        }
+
     def _resolve_routing(self):
-        """Routing nach Datenklasse (Block J-bis). Berechnet die Routing-Entscheidung
-        und – wenn enforce_routing aktiv – zwingt bei vertraulichen Daten LLM UND
-        Embeddings auf den lokalen Pfad (Datenhoheit/DSGVO, fail-closed)."""
+        """Erzwingt lokale Verarbeitung für geschützte Datenklassen."""
         route = gov_routing.decide_route(
             self.data_class,
             risk_class="mittel",
             configured_provider=self._configured_provider,
         )
         self._route = route
-        if not route.requires_local:
-            return route
-        if not self.enforce_routing:
-            self._log(
-                f"   ⚠️  Routing-Hinweis: Datenklasse '{self.data_class}' verlangt "
-                f"lokale Verarbeitung, aber enforce_routing=False – konfigurierter "
-                f"Provider '{self._configured_provider}' wird genutzt (nur Monitoring)."
-            )
+        # Die alte API verzichtet nur auf den automatischen Anbieterwechsel.
+        # Die lokale Verarbeitung wird vor der Ingestion in run() geprüft.
+        if not route.requires_local or not self.enforce_routing:
             return route
         # Durchsetzung: LLM auf lokalen Provider zwingen
         if self.provider not in gov_routing.LOCAL_PROVIDERS:
             self.provider = route.provider
-            self.model = default_model(route.provider)
+            # Lokales Modell per OLLAMA_MODEL überschreibbar (z. B. kleines Modell
+            # für Tests/Ressourcensparen); sonst Provider-Default.
+            self.model = os.environ.get("OLLAMA_MODEL") or default_model(route.provider)
             self._route_enforced = True
             self._log(
                 f"   🔒 Routing erzwungen: vertrauliche Daten → lokales LLM "
@@ -221,11 +250,50 @@ class AuditPipeline:
             )
         return route
 
-    def run(self) -> dict:
-        """Führt die komplette Pipeline aus. Gibt Pfade zu den Berichten zurück."""
+    def run(self, *, missing_document_eval: bool = False) -> dict:
+        """Führt die Prüfung aus. Nur der Chaos-Test missing_document erlaubt leere Eingaben."""
         t_start = time.time()
+        self._reset_stats()
         label = KATALOG_LABELS.get(self.regulatorik, self.regulatorik.upper())
-        self._resolve_routing()
+        route = self._resolve_routing()
+        if route.requires_local:
+            if (
+                self.provider != "ollama"
+                or self.embedding_provider not in gov_routing.LOCAL_PROVIDERS
+            ):
+                raise ValueError(
+                    "Diese Datenklasse erfordert lokale Verarbeitung für LLM und Embeddings."
+                )
+            gov_routing.validate_local_endpoint()
+        validate_context(self.regulatorik)
+        katalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+        katalog_version = katalog.get("katalog_version", "unbekannt")
+        generator = BerichtGenerator(
+            institution=self.institution,
+            pruefer=f"FinRegAgents v2.0 – {label}",
+            regulatorik=self.regulatorik,
+            model=self.model,
+            katalog_version=katalog_version,
+        )
+        sections = [
+            sec
+            for sec in katalog["pruefsektionen"]
+            if not self.sektionen_filter or sec["id"] in self.sektionen_filter
+        ]
+        scope = {(sec["id"], f["id"]) for sec in sections for f in sec["prueffelder"]}
+        if not scope or set(self.sektionen_filter or []) - {
+            sec["id"] for sec in sections
+        }:
+            raise ValueError(
+                "Keine Prüffelder wurden verarbeitet. Ungültige Sektionsauswahl oder leerer Katalog."
+            )
+        if len({fid for _, fid in scope}) != sum(
+            len(sec["prueffelder"]) for sec in sections
+        ):
+            raise ValueError("Die Prüffeld-IDs müssen eindeutig sein.")
+        if len({s["id"] for s in sections}) != len(sections):
+            raise ValueError("Die Sektions-IDs müssen eindeutig sein.")
+        self._partial = len(sections) != len(katalog["pruefsektionen"])
 
         self._log("🚀 FinRegAgents Pipeline v2 gestartet")
         self._log(f"   Regulatorik: {label}")
@@ -242,39 +310,49 @@ class AuditPipeline:
         self._log(f"   → {len(documents)} Dokument-Chunks geladen")
 
         if not documents:
-            raise ValueError(
-                f"Keine Dokumente in '{self.input_dir}' gefunden. "
-                "Bitte Unterordner pdfs/, excel/, interviews/, screenshots/, logs/ prüfen."
-            )
-
-        # ── Schritt 2: Vektorindex ───────────────────────────────────────
-        self._log("\n🔍 Schritt 2/4: Vektorindex aufbauen")
-        embed_model = build_embedding(
-            provider=self.embedding_provider,
-            model=self.embedding_model,
+            if not Path(self.input_dir).is_dir():
+                raise ValueError(f"Eingabeverzeichnis fehlt: {self.input_dir}")
+            if not missing_document_eval:
+                raise ValueError(
+                    "Keine Dokumente gefunden. Unterordner prüfen "
+                    "(pdfs, excel, interviews, screenshots, logs)."
+                )
+        checkpoint_dir = Path(self.output_dir) / ".checkpoints"
+        signature = checkpoint.fingerprint(
+            documents,
+            input_root=str(Path(self.input_dir).resolve()),
+            institution=self.institution,
+            catalog=katalog,
+            regulatorik=self.regulatorik,
+            scope=sorted(scope),
+            prompts=[
+                SYSTEM_PROMPTS[self.regulatorik],
+                SYSTEM_PROMPT_TEMPLATE,
+                ADVERSARIAL_SYSTEM_PROMPTS[self.regulatorik],
+                ADVERSARIAL_PROMPT_TEMPLATE,
+                SKEPTIKER_SYSTEM_PROMPT,
+            ],
+            model=self.model,
+            provider=self.provider,
+            embedding=self.embedding_provider,
+            embedding_model=self.embedding_model,
+            data_class=self.data_class,
+            ollama_host=os.getenv("OLLAMA_HOST")
+            if "ollama" in {self.provider, self.embedding_provider}
+            else None,
+            top_k=self.top_k,
+            adversarial=self.adversarial,
+            skeptiker=self.skeptiker,
+            only_konform=self.skeptiker_only_konform,
+            filter=self.use_relevance_filter,
+            evidence_filter=self.evidence_relevance_filter,
         )
-        ep = self.embedding_provider or "auto"
-        em = self.embedding_model or default_embedding_model(
-            self.embedding_provider or "openai"
-        )
-        self._log(f"   → Embedding: {ep} / {em}")
-        # Settings temporär setzen und danach wiederherstellen, damit kein
-        # dauerhafter globaler State entsteht (wichtig bei mehreren Pipeline-Instanzen)
-        try:
-            _prev_embed = Settings.embed_model
-        except Exception:
-            _prev_embed = None
-        Settings.embed_model = embed_model
-        try:
-            index = VectorStoreIndex.from_documents(
-                documents, show_progress=self.verbose
+        restored = {}
+        if self.resume:
+            restored, self.run_token_stats = checkpoint.restore(
+                checkpoint_dir, signature, scope
             )
-        finally:
-            if _prev_embed is not None:
-                Settings.embed_model = _prev_embed
-            else:
-                Settings._embed_model = None
-        self._log("   → Index fertig")
+            self._log(f"Fortsetzung mit {len(restored)} gespeicherten Befunden.")
 
         # ── Schritt 2b: Relevanz-Filter (Feature-Flag) ───────────────────
         if self.use_relevance_filter:
@@ -338,81 +416,68 @@ class AuditPipeline:
             )
             self._log(f"   → Sampling-Report: {sampling_path}")
 
-            # Rebuild index with filtered documents if any were dropped
-            if n_filtered > 0 and n_kept > 0:
-                self._log("   → Index wird mit gefilterten Dokumenten neu aufgebaut")
-                try:
-                    _prev_embed2 = Settings.embed_model
-                except Exception:
-                    _prev_embed2 = None
-                Settings.embed_model = embed_model
-                try:
-                    index = VectorStoreIndex.from_documents(
-                        kept_docs, show_progress=self.verbose
-                    )
-                finally:
-                    if _prev_embed2 is not None:
-                        Settings.embed_model = _prev_embed2
-                    else:
-                        Settings._embed_model = None
+            documents = kept_docs
+            if not documents:
+                raise ValueError(
+                    "Keine Dokumente nach dem Relevanzfilter übrig. "
+                    "Bitte relevance_sampling.json prüfen."
+                )
 
-        # ── Schritt 3: Prüfkatalog laden & Prüfung durchführen ──────────
-        self._log(f"\n📋 Schritt 3/4: Katalog laden & Prüfung durchführen [{label}]")
-        katalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
-        katalog_version = katalog.get("katalog_version", "unbekannt")
-
-        agent = PrueferAgent(
-            index=index,
-            regulatorik=self.regulatorik,
-            provider=self.provider,
-            model=self.model,
-            top_k=self.top_k,
-            adversarial=self.adversarial,
-            evidence_relevance_filter=self.evidence_relevance_filter,
-        )
+        agent = None
+        if documents and len(restored) < len(scope):
+            self._log("Schritt 2/4: Vektorindex aufbauen")
+            embedding_args = {}
+            if (
+                self._api_key
+                and self.embedding_provider == self.provider
+                and self.provider in {"openai", "gemini"}
+            ):
+                embedding_args["api_key"] = self._api_key
+            embed_model = build_embedding(
+                provider=self.embedding_provider,
+                model=self.embedding_model,
+                **embedding_args,
+            )
+            index = VectorStoreIndex.from_documents(
+                documents,
+                embed_model=embed_model,
+                show_progress=self.verbose,
+                transformations=[SentenceSplitter(id_func=_index_node_id)],
+            )
+            self._log(f"Schritt 3/4: Prüfung durchführen [{label}]")
+            agent = PrueferAgent(
+                index=index,
+                regulatorik=self.regulatorik,
+                provider=self.provider,
+                model=self.model,
+                top_k=self.top_k,
+                adversarial=self.adversarial,
+                evidence_relevance_filter=self.evidence_relevance_filter,
+                api_key=self._api_key
+                if self.provider == self._configured_provider
+                else None,
+            )
         if self.adversarial:
             self._log("   → Adversarial Prompting Layer aktiviert ⚔️")
 
         # Skeptiker-Agent optional initialisieren
         skeptiker_agent = None
-        if self.skeptiker:
+        if self.skeptiker and agent is not None:
             self._log("   → Skeptiker-Agent aktiviert ⚔️")
             skeptiker_agent = SkeptikerAgent(
                 provider=self.provider,
                 model=self.model,
                 only_konform=self.skeptiker_only_konform,
+                api_key=self._api_key
+                if self.provider == self._configured_provider
+                else None,
             )
 
         sektionsergebnisse = []
-        total_felder = 0
+        total_felder = len(scope)
         gepruefte_felder = 0
         review_markierte_felder = 0
-        review_budget_erreicht = False
-        checkpoint_dir = Path(self.output_dir) / ".checkpoints"
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-
-        # Resume: load completed section IDs from checkpoint
-        completed_sektion_ids: set[str] = set()
-        if self.resume:
-            completed_sektion_ids = self._load_completed_sektion_ids(checkpoint_dir)
-            if completed_sektion_ids:
-                self._log(
-                    f"   → Resume-Modus: {len(completed_sektion_ids)} bereits abgeschlossene Sektion(en) werden übersprungen."
-                )
-
-        review_counter = 0
-
-        for sektion in katalog["pruefsektionen"]:
-            if self.sektionen_filter and sektion["id"] not in self.sektionen_filter:
-                continue
-
-            # Resume: skip already-completed sections
-            if sektion["id"] in completed_sektion_ids:
-                self._log(
-                    f"\n  ⏭️  Überspringe bereits abgeschlossene Sektion: {sektion['id']}: {sektion['titel']}"
-                )
-                continue
-
+        for sektion in sections:
             self._log(f"\n  📌 {sektion['id']}: {sektion['titel']}")
             ergebnis = Sektionsergebnis(
                 sektion_id=sektion["id"], titel=sektion["titel"]
@@ -424,11 +489,28 @@ class AuditPipeline:
                     **prueffeld,
                     "rechtsgrundlagen": sektion.get("rechtsgrundlagen", []),
                 }
-                total_felder += 1
+                previous = restored.get((sektion["id"], feld["id"]))
+                if previous is not None:
+                    ergebnis.befunde.append(previous)
+                    gepruefte_felder += 1
+                    continue
 
                 self._log(f"    [{feld['id']}] {feld['frage'][:80]}...")
                 t0 = time.time()
-                befund = agent.pruefe_feld(feld)
+                if agent is None:
+                    befund = Befund(
+                        feld["id"],
+                        feld["frage"],
+                        Bewertung.NICHT_PRUEFBAR,
+                        "Keine auswertbaren Dokumente für die Prüfung vorhanden.",
+                        schweregrad=feld.get("schweregrad"),
+                        review_erforderlich=True,
+                        low_confidence_reasons=["NO_DOCUMENTS"],
+                    )
+                else:
+                    befund = agent.pruefe_feld(feld)
+                if befund.prueffeld_id != feld["id"]:
+                    raise ValueError("Prüffeld und Befund stimmen nicht überein.")
                 dauer = time.time() - t0
                 self._add_token_usage("pruefer", befund.token_usage)
 
@@ -455,9 +537,17 @@ class AuditPipeline:
                 # Skeptiker-Review (optional)
                 if skeptiker_agent:
                     t_sk = time.time()
-                    skeptiker_result = skeptiker_agent.reviewe(befund, feld)
+                    skeptiker_result = skeptiker_agent.reviewe(
+                        befund, feld, agent.last_evidence
+                    )
                     dauer_sk = time.time() - t_sk
-                    if not skeptiker_result.akzeptiert:
+                    if skeptiker_result.status == "failed":
+                        self._log(
+                            "          Gegenprüfung ausgefallen. Manuelles Review erforderlich."
+                        )
+                    elif skeptiker_result.status == "skipped":
+                        self._log("          Gegenprüfung gemäß Auswahl übersprungen.")
+                    elif not skeptiker_result.akzeptiert:
                         empf = skeptiker_result.bewertung_empfehlung
                         self._log(
                             f"          ⚔️  Skeptiker widerspricht!"
@@ -472,35 +562,33 @@ class AuditPipeline:
                     befund = merge_befund_skeptiker(befund, skeptiker_result)
                     self._add_token_usage("skeptiker", skeptiker_result.token_usage)
 
+                if not validate_befund(befund).ok:
+                    befund.review_erforderlich = True
+                    befund.validierungshinweise.append(
+                        "Schemaverstoß vor Ausgabe. Manuelle Prüfung erforderlich."
+                    )
                 self._add_detail_stat(sektion["id"], feld["id"], befund)
                 ergebnis.befunde.append(befund)
                 gepruefte_felder += 1
                 if befund.review_erforderlich:
                     review_markierte_felder += 1
                     if (
-                        self.review_budget is not None
-                        and self.review_budget == 1
+                        self.review_budget
                         and review_markierte_felder >= self.review_budget
+                        and gepruefte_felder < total_felder
                     ):
-                        review_budget_erreicht = True
-                        self._log(
-                            f"  ⏸️ Review-Budget erreicht ({review_markierte_felder}/{self.review_budget}). "
-                            "Lauf wird nach dieser Sektion pausiert."
+                        checkpoint.save(
+                            checkpoint_dir,
+                            [*sektionsergebnisse, ergebnis],
+                            signature,
+                            self.run_token_stats,
+                            self.review_budget,
+                            review_markierte_felder,
+                            True,
                         )
-                        break
-
-                # Review-Budget-Tracking
-                if befund.review_erforderlich and (self.review_budget or 0) > 1:
-                    review_counter += 1
-                    if review_counter >= self.review_budget:
-                        # Save partial section results before raising
-                        sektionsergebnisse.append(ergebnis)
-                        self._save_checkpoint(sektionsergebnisse, checkpoint_dir)
-                        checkpoint_path = checkpoint_dir / "checkpoint_latest.json"
                         raise ReviewBudgetExceeded(
-                            f"Review-Budget von {self.review_budget} erreicht – Prüfung pausiert.\n"
-                            f"   Checkpoint gespeichert: {checkpoint_path}\n"
-                            f"   Weiter mit: python pipeline.py ... --resume"
+                            f"Review-Budget erreicht. {gepruefte_felder}/{total_felder} Felder gespeichert. "
+                            f"Fortsetzung mit --resume im selben Ausgabeverzeichnis {self.output_dir}."
                         )
 
             # Sektions-Eskalation prüfen
@@ -522,33 +610,39 @@ class AuditPipeline:
 
             sektionsergebnisse.append(ergebnis)
 
-            # Checkpoint: Zwischenergebnis sichern
-            self._save_checkpoint(
-                sektionsergebnisse,
+            # Beim Einlesen mehrerer gespeicherter Sektionen den bisherigen Stand nie verkürzen.
+            if gepruefte_felder < len(restored):
+                continue
+            checkpoint.save(
                 checkpoint_dir,
-                review_budget=self.review_budget,
-                review_markierte_felder=review_markierte_felder,
-                review_budget_erreicht=review_budget_erreicht,
-            )
-            if review_budget_erreicht:
-                break
-
-        if gepruefte_felder == 0:
-            raise ValueError(
-                "Keine Prüffelder wurden verarbeitet. "
-                "Bitte --sektionen prüfen oder einen Katalog mit gültigen Prüffeldern verwenden."
+                sektionsergebnisse,
+                signature,
+                self.run_token_stats,
+                self.review_budget,
+                review_markierte_felder,
+                gepruefte_felder < total_felder,
             )
 
         # ── Schritt 4: Berichte generieren ───────────────────────────────
         self._log("\n📝 Schritt 4/4: Prüfberichte generieren")
-        generator = BerichtGenerator(
-            institution=self.institution,
-            pruefer=f"FinRegAgents v2.0 – {label}",
-            regulatorik=self.regulatorik,
-            model=self.model,
-            katalog_version=katalog_version,
-        )
         stats_file, costs = self._write_run_stats()
+        try:
+            gov_paths, generator.gate = self._write_governance_artifacts(
+                sektionsergebnisse, costs, katalog_version
+            )
+        except Exception:
+            # Prüfberichte bleiben verfügbar. Ein Fehler darf nie zur Freigabe führen.
+            gov_paths = {}
+            generator.gate = {
+                "passed": False,
+                "audit_id": self.run_token_stats["audit_id"],
+                "note": "Nicht bewertet – Governance-Prüfung fehlgeschlagen. Keine Freigabe.",
+            }
+            logger.exception(
+                "Governance-Prüfung fehlgeschlagen (Audit %s)",
+                generator.gate["audit_id"],
+            )
+            self._log(generator.gate["note"])
         report_paths = generator.generiere_alle_berichte(
             sektionsergebnisse=sektionsergebnisse,
             output_dir=self.output_dir,
@@ -556,21 +650,12 @@ class AuditPipeline:
             stats_file=stats_file,
             verbose=self.verbose_token_details,
         )
-        if self.evidence_relevance_filter:
+        if self.evidence_relevance_filter and agent is not None:
             report_paths["relevance_filter_report"] = (
                 self._write_relevance_filter_report(agent)
             )
 
-        # ── Governance-Artefakte (QS-/Epistemik): Trace, Summary, Eval/Gate ──
-        try:
-            gov_paths = self._write_governance_artifacts(
-                sektionsergebnisse, costs, katalog_version
-            )
-            report_paths.update(gov_paths)
-        except Exception as e:  # niemals den Lauf wegen Governance-Artefakten abbrechen
-            logger.warning(
-                "Governance-Artefakte konnten nicht geschrieben werden: %s", e
-            )
+        report_paths.update(gov_paths)
 
         # ── Zusammenfassung ──────────────────────────────────────────────
         t_total = time.time() - t_start
@@ -581,7 +666,7 @@ class AuditPipeline:
         if self.review_budget is not None:
             self._log(
                 f"   Review-Budget: {review_markierte_felder}/{self.review_budget} "
-                f"(erreicht={review_budget_erreicht})"
+                "(vollständig)"
             )
         self._log("   Berichte:")
         for fmt, pth in report_paths.items():
@@ -605,11 +690,11 @@ class AuditPipeline:
 
     def _write_governance_artifacts(
         self, sektionsergebnisse: list, costs: dict, katalog_version: str
-    ) -> dict:
+    ) -> tuple[dict, dict]:
         """Schreibt Decision-Trace, Governance-Summary und (falls Golden vorhanden)
-        Eval-/Release-Gate-Ergebnis. Additiv und nicht-brechend."""
+        Eval-/Release-Gate-Ergebnis. Vor der Ausgabe der Prüfberichte."""
         out_dir = Path(self.output_dir)
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
         # Routing-Entscheidung aus _resolve_routing() wiederverwenden.
         route = self._route or gov_routing.decide_route(
@@ -627,6 +712,7 @@ class AuditPipeline:
             catalog_version=katalog_version,
             data_class=self.data_class,
             agent_version="2.0",
+            audit_id=self.run_token_stats["audit_id"],
         )
 
         actual_befunde: list[dict] = []
@@ -648,6 +734,18 @@ class AuditPipeline:
                     routing_reason=route.reason,
                     term_drift_warnings=getattr(b, "term_drift_warnings", []),
                     schema_valid=schema_ok,
+                    model_evaluated=b.model_evaluated,
+                    review_status=b.review_status,
+                    disputed_positions=b.disputed_positions,
+                    provenance=[
+                        {
+                            "id": cp.provenance_id,
+                            "chunks": cp.source_chunk_ids,
+                            "sources": cp.source_ids,
+                            "status": cp.status.value,
+                        }
+                        for cp in b.claim_provenance
+                    ],
                 )
                 actual_befunde.append(
                     {
@@ -671,14 +769,46 @@ class AuditPipeline:
         )
 
         # Eval gegen Golden Dataset (falls vorhanden) + Release-Gate
-        eval_result, gate_result = {}, {}
+        eval_result, gate_result = (
+            {},
+            {"passed": False, "note": "Nicht bewertet – Referenzdatensatz fehlt."},
+        )
         golden = gov_eval.load_golden(self.regulatorik)
         if golden:
             eval_result = gov_eval.evaluate(actual_befunde, golden)
             gate_result = gov_eval.release_gate(eval_result)
+            if (
+                self._partial
+                or eval_result.get("missing")
+                or not eval_result.get("cases")
+            ):
+                gate_result.update(
+                    passed=False,
+                    note="Nicht bewertet – Prüfumfang oder Referenzvergleich unvollständig.",
+                )
+            elif any(
+                not b.model_evaluated
+                or b.review_status == "failed"
+                or b.review_erforderlich
+                for s in sektionsergebnisse
+                for b in s.befunde
+            ):
+                gate_result.update(
+                    passed=False,
+                    note="Gesperrt – offene Reviews oder unvollständige Modellprüfung.",
+                )
+            elif golden.regulatorik != self.regulatorik or golden.origin == "seed":
+                gate_result.update(
+                    passed=False, note="Keine passende fachlich freigegebene Referenz."
+                )
 
+        gate_result["audit_id"] = self.run_token_stats["audit_id"]
         metrics = {"valid_tasks": valid_tasks, "befunde": len(actual_befunde)}
-        dtrace.run_end(status="ok", cost=gov_costs, metrics=metrics)
+        dtrace.run_end(
+            status="ok" if gate_result["passed"] else "not_released",
+            cost=gov_costs,
+            metrics=metrics,
+        )
 
         # Monitoring-Summary für das Dashboard
         summary = gov_monitoring.build_run_summary(
@@ -692,6 +822,7 @@ class AuditPipeline:
             route={
                 "data_class": self.data_class,
                 "configured_provider": self._configured_provider,
+                "embedding_provider": self.embedding_provider,
                 "effective_provider": self.provider,
                 "requires_local": route.requires_local,
                 "enforced": self._route_enforced,
@@ -701,6 +832,10 @@ class AuditPipeline:
             eval_result=eval_result,
             gate_result=gate_result,
         )
+        summary["audit_id"] = self.run_token_stats["audit_id"]
+        summary["institution_id"] = hashlib.sha256(
+            self.institution.encode()
+        ).hexdigest()
         summary_path = gov_monitoring.write_run_summary(summary, out_dir)
 
         self._log(
@@ -716,7 +851,7 @@ class AuditPipeline:
         return {
             "decision_trace": str(trace_path),
             "governance_summary": summary_path,
-        }
+        }, gate_result
 
     def _write_relevance_filter_report(self, agent: PrueferAgent) -> str:
         out_dir = Path(self.output_dir)
@@ -744,66 +879,6 @@ class AuditPipeline:
             json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         return str(out_path)
-
-    def _save_checkpoint(
-        self,
-        sektionsergebnisse: list,
-        checkpoint_dir: Path,
-        review_budget: int | None = None,
-        review_markierte_felder: int = 0,
-        review_budget_erreicht: bool = False,
-    ):
-        """Sichert Zwischenergebnisse nach jeder Sektion."""
-        try:
-            data = []
-            for s in sektionsergebnisse:
-                data.append(
-                    {
-                        "id": s.sektion_id,
-                        "titel": s.titel,
-                        "befunde": [
-                            {
-                                "id": b.prueffeld_id,
-                                "bewertung": b.bewertung.value,
-                                "confidence": b.confidence,
-                                "review_erforderlich": b.review_erforderlich,
-                                "begruendung": b.begruendung[:200],
-                            }
-                            for b in s.befunde
-                        ],
-                    }
-                )
-            path = checkpoint_dir / "checkpoint_latest.json"
-            path.write_text(
-                json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            if review_budget is not None:
-                meta_path = checkpoint_dir / "checkpoint_meta.json"
-                meta_payload = {
-                    "review_budget": review_budget,
-                    "review_markierte_felder": review_markierte_felder,
-                    "review_budget_erreicht": review_budget_erreicht,
-                    "fortsetzung_erforderlich": review_budget_erreicht,
-                }
-                meta_path.write_text(
-                    json.dumps(meta_payload, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-        except Exception as e:
-            logger.warning("Checkpoint-Fehler (Pipeline läuft weiter): %s", e)
-
-    def _load_completed_sektion_ids(self, checkpoint_dir: Path) -> set[str]:
-        """Loads already-completed section IDs from the latest checkpoint."""
-        checkpoint_path = checkpoint_dir / "checkpoint_latest.json"
-        if not checkpoint_path.exists():
-            logger.warning("Keine Checkpoint-Datei gefunden unter: %s", checkpoint_path)
-            return set()
-        try:
-            data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            return {entry["id"] for entry in data if "id" in entry}
-        except Exception as e:
-            logger.warning("Fehler beim Laden des Checkpoints: %s", e)
-            return set()
 
     def _add_token_usage(self, agent_name: str, usage: dict):
         input_tokens = int((usage or {}).get("input", 0))
@@ -917,23 +992,19 @@ def main():
         description="FinRegAgents v2 – Multi-Regulatorik Audit-Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-Regulatorik-Optionen:
-  gwg     → GwG-Sonderprüfung (AML/CFT) – 34 Prüffelder
-  dora    → DORA – Digital Operational Resilience Act – 18 Prüffelder
-  marisk  → MaRisk-Prüfung – 22 Prüffelder
-  wphg    → WpHG / MaComp-Prüfung – 20 Prüffelder
+Regulatorik-Optionen: gwg, dora, marisk, wphg, amlr, micar, macomp, kwg_crr
 
 Beispiele:
   python pipeline.py --input ./docs --institution "Musterbank AG" --regulatorik gwg
   python pipeline.py --input ./docs --regulatorik dora --sektionen D01 D04
   python pipeline.py --input ./docs --regulatorik marisk
-  python pipeline.py --input ./docs --regulatorik wphg --model claude-opus-4-5
+  python pipeline.py --input ./docs --regulatorik wphg --data-class public --provider anthropic --model claude-opus-4-5
   python pipeline.py --input ./docs --regulatorik gwg --adversarial
   python pipeline.py --input ./docs --regulatorik gwg --adversarial --skeptiker
-  python pipeline.py --input ./docs --regulatorik wphg --provider openai --model gpt-4o
-  python pipeline.py --input ./docs --regulatorik gwg --provider gemini --model gemini-2.5-pro
+  python pipeline.py --input ./docs --regulatorik wphg --data-class public --provider openai --model gpt-4o
+  python pipeline.py --input ./docs --regulatorik gwg --data-class public --provider gemini --model gemini-2.5-pro
   python pipeline.py --input ./docs --regulatorik gwg --provider ollama --model llama3.3
-  python pipeline.py --input ./docs --regulatorik gwg --provider mistral --embedding-provider mistral
+  python pipeline.py --input ./docs --regulatorik gwg --data-class public --provider mistral --embedding-provider mistral
         """,
     )
     parser.add_argument(
@@ -956,11 +1027,10 @@ Beispiele:
     )
     parser.add_argument(
         "--provider",
-        default="anthropic",
+        default="ollama",
         choices=list_providers(),
         help=(
-            "LLM-Provider (Default: anthropic). "
-            f"Verfügbar: {', '.join(list_providers())}"
+            f"LLM-Provider (Default: ollama). Verfügbar: {', '.join(list_providers())}"
         ),
     )
     parser.add_argument(
@@ -974,7 +1044,7 @@ Beispiele:
         dest="embedding_provider",
         choices=list_embedding_providers() + [None],
         help=(
-            "Embedding-Provider (Default: auto – openai wenn Key vorhanden, sonst fastembed). "
+            "Embedding-Provider (Default: fastembed). "
             f"Verfügbar: {', '.join(list_embedding_providers())}"
         ),
     )
@@ -1050,10 +1120,7 @@ Beispiele:
     parser.add_argument(
         "--enforce-routing",
         action="store_true",
-        default=False,
-        dest="enforce_routing",
-        help="Routing nach Datenklasse DURCHSETZEN: vertrauliche Daten zwingen LLM "
-        "und Embeddings auf den lokalen Pfad (fail-closed). Ohne Flag nur Monitoring.",
+        help="Veraltet. Routing nach Datenklasse ist immer aktiv.",
     )
     parser.add_argument(
         "--relevance-filter",
@@ -1067,7 +1134,7 @@ Beispiele:
         "--resume",
         action="store_true",
         default=False,
-        help="Setzt eine pausierte Prüfung fort (liest den letzten Checkpoint und überspringt bereits abgeschlossene Sektionen).",
+        help="Setzt eine pausierte Prüfung fort (liest den letzten Checkpoint und übernimmt alle gespeicherten Befunde).",
     )
     args = parser.parse_args()
 
@@ -1094,13 +1161,14 @@ Beispiele:
         resume=args.resume,
         local_embeddings=args.local_embeddings,
         data_class=args.data_class,
-        enforce_routing=args.enforce_routing,
     )
     try:
         pipeline.run()
     except ReviewBudgetExceeded as exc:
         print(f"\n⏸️  {exc}")
-        sys.exit(0)
+        sys.exit(2)
+    except ValueError as exc:
+        parser.exit(1, f"Prüfung abgebrochen: {exc}\n")
 
 
 if __name__ == "__main__":

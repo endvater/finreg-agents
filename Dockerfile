@@ -18,6 +18,9 @@ RUN useradd --uid 1000 --create-home appuser
 
 COPY --chown=appuser:appuser . .
 
+RUN mkdir -p reports/output streamlit_tmp_docs eval_runtime && \
+    chown appuser:appuser reports/output streamlit_tmp_docs eval_runtime
+
 USER appuser
 
 EXPOSE 9000

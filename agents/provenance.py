@@ -7,6 +7,7 @@ based on keyword overlap with retrieved document chunks.
 
 from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
 import re
 
 # German stopwords to filter out from keyword matching
@@ -282,8 +283,8 @@ _MIN_KEYWORD_OVERLAP = 3
 
 
 class CorroborationStatus(str, Enum):
-    CORROBORATED = "corroborated"  # 2+ chunks support it
-    SINGLE_SOURCED = "single_sourced"  # exactly 1 chunk supports it
+    CORROBORATED = "corroborated"  # 2+ distinct source documents
+    SINGLE_SOURCED = "single_sourced"  # one source or unknown source identity
     UNVERIFIED = "unverified"  # no chunk found
 
 
@@ -295,6 +296,7 @@ class ClaimProvenance:
         default_factory=list
     )  # which chunk node_ids support it
     provenance_id: str = ""  # short ID like "C001"
+    source_ids: list[str] = field(default_factory=list)
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -320,18 +322,30 @@ def _extract_keywords(sentence: str) -> set[str]:
 
 def _get_chunk_id(node) -> str:
     """Get a stable ID for a retrieved chunk node."""
-    try:
-        node_id = node.node.node_id
-        if node_id:
-            return node_id
-    except AttributeError:
-        pass
-    # Fallback: hash of first 50 chars of text
-    try:
-        text = node.node.text[:50]
-        return f"hash_{abs(hash(text)):x}"
-    except AttributeError:
-        return f"hash_{abs(hash(str(node))):x}"
+    raw = getattr(node, "node", node)
+    return (
+        getattr(raw, "node_id", None)
+        or "hash_" + hashlib.sha256(str(raw).encode()).hexdigest()[:16]
+    )
+
+
+def source_id(node):
+    md = getattr(getattr(node, "node", node), "metadata", None) or {}
+    if md.get("file_hash"):
+        return md["file_hash"]
+    name = md.get("file_path") or md.get("source")
+    return hashlib.sha256(str(name).encode()).hexdigest() if name else None
+
+
+def supporting_nodes(claim, nodes):
+    keywords = _extract_keywords(claim)
+    for node in nodes:
+        raw = getattr(node, "node", node)
+        text = getattr(raw, "text", None)
+        if text is None:
+            text = node.get_content() if hasattr(node, "get_content") else str(raw)
+        if _chunk_contains_keywords(text[:2000], keywords):
+            yield node
 
 
 def _chunk_contains_keywords(chunk_text: str, keywords: set[str]) -> bool:
@@ -359,26 +373,12 @@ def annotate_claims(
 
     for i, sentence in enumerate(sentences):
         provenance_id = f"C{i + 1:03d}"
-        keywords = _extract_keywords(sentence)
-
-        supporting_chunk_ids: list[str] = []
-
-        for node in retrieved_nodes:
-            try:
-                chunk_text = node.node.text
-            except AttributeError:
-                try:
-                    chunk_text = node.get_content()
-                except AttributeError:
-                    chunk_text = str(node)
-
-            if _chunk_contains_keywords(chunk_text, keywords):
-                supporting_chunk_ids.append(_get_chunk_id(node))
-
-        n_supporting = len(supporting_chunk_ids)
-        if n_supporting >= 2:
+        hits = list(supporting_nodes(sentence, retrieved_nodes))
+        supporting_chunk_ids = list(dict.fromkeys(_get_chunk_id(n) for n in hits))
+        sources = {source_id(n) for n in hits if source_id(n)}
+        if len(sources) >= 2:
             status = CorroborationStatus.CORROBORATED
-        elif n_supporting == 1:
+        elif hits:
             status = CorroborationStatus.SINGLE_SOURCED
         else:
             status = CorroborationStatus.UNVERIFIED
@@ -388,6 +388,7 @@ def annotate_claims(
                 claim_text=sentence,
                 status=status,
                 source_chunk_ids=supporting_chunk_ids,
+                source_ids=sorted(sources),
                 provenance_id=provenance_id,
             )
         )

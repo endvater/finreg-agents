@@ -48,10 +48,12 @@ class DecisionTrace:
         data_class: str = "confidential",
         prompt_version: Optional[str] = None,
         agent_version: Optional[str] = None,
+        audit_id: Optional[str] = None,
     ) -> None:
         self._append(
             {
                 "event": "run_start",
+                "audit_id": audit_id or self.run_id,
                 "schema_version": TRACE_SCHEMA_VERSION,
                 "regulatorik": regulatorik,
                 "provider": provider,
@@ -77,6 +79,10 @@ class DecisionTrace:
         routing_reason: Optional[str] = None,
         term_drift_warnings: Optional[list] = None,
         schema_valid: Optional[bool] = None,
+        review_status: str = "not_requested",
+        model_evaluated: bool = False,
+        disputed_positions: Optional[dict] = None,
+        provenance: Optional[list] = None,
     ) -> None:
         self._append(
             {
@@ -92,6 +98,10 @@ class DecisionTrace:
                 "routing_reason": routing_reason,
                 "term_drift_warnings": term_drift_warnings or [],
                 "schema_valid": schema_valid,
+                "review_status": review_status,
+                "model_evaluated": model_evaluated,
+                "disputed_positions": disputed_positions,
+                "provenance": provenance or [],
             }
         )
 

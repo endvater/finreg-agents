@@ -13,7 +13,6 @@ Start:
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 import streamlit as st
 
@@ -23,6 +22,7 @@ from governance.agent_card import load_cards, cards_summary
 from governance.routing import load_policy
 from governance.evaluation import load_golden
 from governance.eval_sets import eval_sets_summary
+from governance.trace import what_changed
 
 
 def _output_dir() -> str:
@@ -30,6 +30,24 @@ def _output_dir() -> str:
     if "--output-dir" in args:
         return args[args.index("--output-dir") + 1]
     return "./reports/output"
+
+
+def _golden_info(regulatorik):
+    try:
+        dataset = load_golden(regulatorik)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {
+            "regulatorik": regulatorik,
+            "dataset": "Fehler beim Einlesen",
+            "version": "—",
+            "fälle": 0,
+        }
+    return {
+        "regulatorik": regulatorik,
+        "dataset": dataset.dataset_id if dataset else "—",
+        "version": dataset.version if dataset else "—",
+        "fälle": len(dataset.cases) if dataset else 0,
+    }
 
 
 st.set_page_config(
@@ -45,7 +63,7 @@ st.caption(
 )
 
 snap = monitoring.fleet_snapshot(OUT)
-runs = monitoring.collect_runs(OUT)
+runs = monitoring.collect_runs(OUT, include_traces=True)
 
 tab_over, tab_quality, tab_evid, tab_route, tab_eval, tab_reg = st.tabs(
     [
@@ -94,7 +112,6 @@ with tab_over:
                 }
                 for r in runs
             ],
-            use_container_width=True,
         )
 
 # ── Qualität & Confidence ───────────────────────────────────────────────────
@@ -136,16 +153,14 @@ with tab_evid:
             "Hohe Werte = Hinweis auf Phantom-Zitate / widersprüchliche Befunde – "
             "kein Fehler, sondern QS-Signal (Block L)."
         )
-        traces = (
-            sorted(Path(OUT).glob("decision_trace_*.jsonl"))
-            if Path(OUT).exists()
-            else []
-        )
-        if len(traces) >= 2:
-            from governance.trace import what_changed
-
-            st.subheader("what_changed (zwei jüngste Traces)")
-            st.dataframe(what_changed(traces[-2], traces[-1]), use_container_width=True)
+        pair = monitoring.latest_trace_pair(runs)
+        if pair:
+            previous, current = pair
+            st.subheader(f"Änderungen in {current['regulatorik'].upper()}")
+            st.caption(f"{previous['run_id']} → {current['run_id']}")
+            st.dataframe(what_changed(previous["trace_path"], current["trace_path"]))
+        else:
+            st.caption("Noch keine zwei vergleichbaren Läufe im selben Arbeitsbereich.")
     else:
         st.info("Keine Läufe.")
 
@@ -162,7 +177,6 @@ with tab_route:
         st.subheader("Tatsächliches Routing je Lauf")
         st.dataframe(
             [{"run_id": r["run_id"], **(r.get("route") or {})} for r in runs],
-            use_container_width=True,
         )
 
 # ── Eval & Release-Gate ─────────────────────────────────────────────────────
@@ -175,7 +189,9 @@ with tab_eval:
                 continue
             status = "✅ PASS" if gate.get("passed") else "⛔ BLOCKED"
             with st.expander(f"{r['run_id']} – {status}"):
-                st.dataframe(gate.get("checks", []), use_container_width=True)
+                st.write(gate.get("note", ""))
+                if gate.get("checks"):
+                    st.dataframe(gate["checks"])
                 if r.get("eval"):
                     st.json(r["eval"])
     else:
@@ -185,16 +201,7 @@ with tab_eval:
         )
     st.subheader("Golden-Datasets je Verordnung")
     st.dataframe(
-        [
-            {
-                "regulatorik": reg,
-                "dataset": (g.dataset_id if (g := load_golden(reg)) else "—"),
-                "version": (g.version if g else "—"),
-                "fälle": (len(g.cases) if g else 0),
-            }
-            for reg in ["gwg", "amlr", "micar", "macomp", "kwg_crr"]
-        ],
-        use_container_width=True,
+        [_golden_info(reg) for reg in ["gwg", "amlr", "micar", "macomp", "kwg_crr"]],
     )
     st.subheader("Eval-Splits (Security / Chaos / Drift)")
     st.json(eval_sets_summary())

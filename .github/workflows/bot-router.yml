@@ -92,7 +92,8 @@ jobs:
 
       - name: Skip when no bot label is set
         if: steps.bot.outputs.name == ''
-        run: echo "No bot selected. Add one label: bot:codex, bot:claude or bot:gemini."
+        run: |
+          echo "No bot selected. Add one label: bot:codex, bot:claude or bot:gemini."
 
       - name: Dispatch bot request
         if: steps.bot.outputs.name != ''
