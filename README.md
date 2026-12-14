@@ -345,7 +345,7 @@ Danach läuft die GUI unter:
 
 - `http://localhost:9000`
 
-> **Warnung:** Das `0.0.0.0`-Binding ist nur für lokale Nutzung bzw. Trusted-Netze gedacht. Für öffentliche Deployments die App nur hinter Reverse Proxy + Auth betreiben.
+Der Compose-Dienst ist standardmäßig nur über `127.0.0.1:9000` erreichbar. Für einen Zugriff aus dem Netzwerk ist eine vorgeschaltete Authentifizierung und Autorisierung mit getrennten Dokumentberechtigungen erforderlich.
 
 Nützlich:
 
@@ -364,7 +364,7 @@ Fertiges Release-Image (GHCR):
 
 ```bash
 docker pull ghcr.io/endvater/finreg-agents:v2.4.0
-docker run --rm -p 9000:9000 --env-file .env ghcr.io/endvater/finreg-agents:v2.4.0
+docker run --rm -p 127.0.0.1:9000:9000 --env-file .env ghcr.io/endvater/finreg-agents:v2.4.0
 ```
 
 #### Lokales LLM (Datenhoheit) + Eval-Sets per Compose-Profil

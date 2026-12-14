@@ -12,6 +12,7 @@ from pathlib import Path
 from datetime import datetime
 from pipeline import AuditPipeline, KATALOG_REGISTRY, KATALOG_LABELS
 from ui_drift import build_befund_index, build_drift_rows
+from ui_security import UPLOAD_EXTENSIONS, safe_csv_cell, validate_uploads
 from agents.llm_factory import list_providers, default_model
 
 logger = logging.getLogger(__name__)
@@ -642,16 +643,23 @@ with setup_tab:
         # File uploader logic
         uploaded_files = st.file_uploader(
             "Dokumente hochladen (PDF, Excel, JSON/YAML, Bilder)",
+            type=sorted(UPLOAD_EXTENSIONS),
             accept_multiple_files=True,
         )
         if uploaded_files:
+            upload_error = validate_uploads(uploaded_files)
+            if upload_error:
+                st.error(upload_error)
             upload_ids = [f.file_id for f in uploaded_files]
             if (
-                st.session_state.get("prepared_uploads") == upload_ids
+                not upload_error
+                and st.session_state.get("prepared_uploads") == upload_ids
                 and TMP_DOC_DIR.is_dir()
             ):
                 input_dir = str(TMP_DOC_DIR)
-            if st.button("Dateien für Prüfung vorbereiten"):
+            if st.button(
+                "Dateien für Prüfung vorbereiten", disabled=bool(upload_error)
+            ):
                 if TMP_DOC_DIR.exists():
                     shutil.rmtree(TMP_DOC_DIR)
 
@@ -968,7 +976,10 @@ with result_tab:
             if csv_rows:
                 writer = csv.DictWriter(csv_buffer, fieldnames=list(csv_rows[0].keys()))
                 writer.writeheader()
-                writer.writerows(csv_rows)
+                writer.writerows(
+                    {key: safe_csv_cell(value) for key, value in row.items()}
+                    for row in csv_rows
+                )
             st.download_button(
                 "Queue-Übersicht exportieren (CSV)",
                 data=csv_buffer.getvalue(),
