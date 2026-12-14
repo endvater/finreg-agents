@@ -46,18 +46,10 @@ jobs:
             exit 1
           fi
 
-      - name: Create GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v2.0.6
-        with:
-          app-id: ${{ secrets.FINREG_APP_ID }}
-          private-key: ${{ secrets.FINREG_APP_PRIVATE_KEY }}
-
       - name: Resolve target bot
         id: bot
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
-          github-token: ${{ steps.app-token.outputs.token }}
           script: |
             const map = {
               "bot:codex": "codex",
@@ -100,6 +92,15 @@ jobs:
         if: steps.bot.outputs.name == ''
         run: |
           echo "No bot selected. Add one label: bot:codex, bot:claude or bot:gemini."
+
+      - name: Create GitHub App token
+        id: app-token
+        # Erst nach der Label-Auswertung: PRs ohne Bot-Label brauchen kein App-Token.
+        if: steps.bot.outputs.name != ''
+        uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v2.0.6
+        with:
+          app-id: ${{ secrets.FINREG_APP_ID }}
+          private-key: ${{ secrets.FINREG_APP_PRIVATE_KEY }}
 
       - name: Dispatch bot request
         if: steps.bot.outputs.name != ''
