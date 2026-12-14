@@ -13,6 +13,11 @@ Dieses Template richtet ein label-gesteuertes Routing fuer `codex`, `claude` und
 2. `bot-router.yml` erstellt ein GitHub-App-Token und dispatcht `repository_dispatch` mit Payload.
 3. `bot-worker-template.yml` nimmt das Event entgegen und fuehrt den passenden Bot-Zweig aus.
 
+Der Router laeuft bei `pull_request`, nicht bei `pull_request_target`: GitHub sperrt
+`pull_request_target` in oeffentlichen Repositories standardmaessig. PRs aus Forks
+loesen den Router deshalb nicht aus. Fuer sie bleibt der manuelle Start ueber
+`workflow_dispatch`.
+
 ## GitHub App Setup
 
 1. GitHub App in der Organisation/User erstellen.

@@ -1,7 +1,10 @@
 name: Bot Router (GitHub App)
 
 on:
-  pull_request_target:
+  # pull_request statt pull_request_target: GitHub sperrt pull_request_target in
+  # öffentlichen Repositories standardmäßig. Secrets gibt es damit nur für PRs aus
+  # diesem Repository, Fork-PRs überspringt der Job unten.
+  pull_request:
     types: [opened, reopened, synchronize, labeled, ready_for_review]
   workflow_dispatch:
     inputs:
@@ -25,7 +28,10 @@ permissions:
 
 jobs:
   route:
-    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -42,7 +48,7 @@ jobs:
 
       - name: Create GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v1.11.6
+        uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v2.0.6
         with:
           app-id: ${{ secrets.FINREG_APP_ID }}
           private-key: ${{ secrets.FINREG_APP_PRIVATE_KEY }}
@@ -105,7 +111,7 @@ jobs:
             const bot = "${{ steps.bot.outputs.name }}";
             let headRef = "";
 
-            if (context.eventName === "pull_request_target") {
+            if (context.eventName === "pull_request") {
               headRef = context.payload.pull_request.head.ref;
             } else {
               const pr = await github.rest.pulls.get({
