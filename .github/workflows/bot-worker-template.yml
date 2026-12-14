@@ -3,54 +3,62 @@ name: Bot Worker (Template)
 on:
   repository_dispatch:
     types: [bot_requested]
+  workflow_call:
+    inputs:
+      pr_number:
+        type: string
+        required: true
+      bot:
+        type: string
+        required: true
+      head_sha:
+        type: string
+        required: true
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
 
 jobs:
   worker:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-      issues: write
+    env:
+      PR_NUMBER: ${{ inputs.pr_number || github.event.client_payload.pr_number }}
+      BOT: ${{ inputs.bot || github.event.client_payload.bot }}
+      HEAD_SHA: ${{ inputs.head_sha || github.event.client_payload.head_sha }}
     steps:
-      - name: Create GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v1.11.6
-        with:
-          app-id: ${{ secrets.FINREG_APP_ID }}
-          private-key: ${{ secrets.FINREG_APP_PRIVATE_KEY }}
-
-      - name: Checkout PR branch
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-          ref: ${{ github.event.client_payload.head_ref }}
-          fetch-depth: 0
-
-      - name: Show payload
+      - name: Validate bot request
         run: |
-          echo "Bot: ${{ github.event.client_payload.bot }}"
-          echo "PR: ${{ github.event.client_payload.pr_number }}"
-          echo "Sender: ${{ github.event.client_payload.sender }}"
+          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BOT" =~ ^(codex|claude|gemini)$ ]]; then
+            echo "::error::Bot, PR-Nummer oder Commit ungültig."
+            exit 1
+          fi
+
+      - name: Checkout PR head
+        id: checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # Auch Forks haben im Zielrepository eine eigene Pull-Request-Referenz.
+          ref: refs/pull/${{ env.PR_NUMBER }}/head
+          persist-credentials: false
+
+      - name: Verify requested commit
+        env:
+          CHECKED_OUT_SHA: ${{ steps.checkout.outputs.commit }}
+        run: |
+          if [[ "$CHECKED_OUT_SHA" != "$HEAD_SHA" ]]; then
+            echo "::error::Der Stand von PR #$PR_NUMBER hat sich geändert. Bitte neu starten."
+            exit 1
+          fi
+          echo "Worker-Vorlage für $BOT auf PR #$PR_NUMBER ($HEAD_SHA)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Execute Codex template
-        if: github.event.client_payload.bot == 'codex'
-        run: |
-          echo "TODO: Codex-Automation hier einbauen."
-          echo "Beispiel: Lint/Fix laufen lassen und Commit vorbereiten."
+        if: env.BOT == 'codex'
+        run: echo "TODO – Codex-Automation hier einbauen."
 
       - name: Execute Claude template
-        if: github.event.client_payload.bot == 'claude'
-        run: |
-          echo "TODO: Claude-Review-Automation hier einbauen."
-          echo "Beispiel: Review-Zusammenfassung als PR-Kommentar posten."
+        if: env.BOT == 'claude'
+        run: echo "TODO – Claude-Review-Automation hier einbauen."
 
       - name: Execute Gemini template
-        if: github.event.client_payload.bot == 'gemini'
-        run: |
-          echo "TODO: Gemini-Doku-Automation hier einbauen."
-          echo "Beispiel: README/Changelog Checks und Kommentar posten."
+        if: env.BOT == 'gemini'
+        run: echo "TODO – Gemini-Doku-Automation hier einbauen."

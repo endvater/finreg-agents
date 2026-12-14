@@ -1,9 +1,6 @@
 name: Bot Router (GitHub App)
 
 on:
-  # pull_request statt pull_request_target: GitHub sperrt pull_request_target in
-  # öffentlichen Repositories standardmäßig. Secrets gibt es damit nur für PRs aus
-  # diesem Repository, Fork-PRs überspringt der Job unten.
   pull_request:
     types: [opened, reopened, synchronize, labeled, ready_for_review]
   workflow_dispatch:
@@ -23,8 +20,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
+  pull-requests: read
 
 jobs:
   route:
@@ -33,124 +29,112 @@ jobs:
       (!github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-      issues: write
+    outputs:
+      bot: ${{ steps.bot.outputs.name }}
+      pr_number: ${{ steps.bot.outputs.pr_number }}
+      head_sha: ${{ steps.bot.outputs.head_sha }}
+      mode: ${{ steps.mode.outputs.mode }}
     steps:
-      - name: Validate pr_number input
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          if ! [[ "${{ github.event.inputs.pr_number }}" =~ ^[0-9]+$ ]]; then
-            echo "::error::pr_number must be numeric"
-            exit 1
-          fi
-
       - name: Resolve target bot
         id: bot
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
-            const map = {
-              "bot:codex": "codex",
-              "bot:claude": "claude",
-              "bot:gemini": "gemini",
-            };
+            const bots = ["codex", "claude", "gemini"];
+            const {payload} = context;
+            let pr = payload.pull_request;
+            let bot;
 
             if (context.eventName === "workflow_dispatch") {
-              const inputs = context.payload.inputs || {};
-              const bot = String(inputs.bot || "");
-              const prNumber = Number(String(inputs.pr_number || ""));
-              if (!["codex", "claude", "gemini"].includes(bot)) {
-                core.setFailed(`Unsupported bot value: ${bot}`);
+              bot = payload.inputs.bot;
+              const number = Number(payload.inputs.pr_number);
+              if (!bots.includes(bot) || !Number.isSafeInteger(number) || number <= 0) {
+                core.setFailed("Bot oder PR-Nummer ungültig.");
                 return;
               }
-              if (!Number.isInteger(prNumber) || prNumber <= 0) {
-                core.setFailed(`Invalid pr_number: ${inputs.pr_number}`);
-                return;
-              }
-              core.setOutput("name", bot);
-              core.setOutput("pr_number", String(prNumber));
-              return;
-            }
-
-            const labels = context.payload.pull_request.labels.map((l) => l.name.toLowerCase());
-            const selected = labels.filter((label) => map[label]);
-            if (selected.length > 1) {
-              core.setFailed(`Mehrere Bot-Labels gefunden: ${selected.join(", ")}. Bitte nur eines setzen.`);
-              return;
-            }
-            if (selected.length === 0) {
-              core.info("No bot label found (expected: bot:codex, bot:claude, bot:gemini).");
-              core.setOutput("name", "");
+              ({data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number}));
             } else {
-              core.setOutput("name", map[selected[0]]);
+              const labels = pr.labels.map(label => label.name.toLowerCase());
+              const selected = bots.filter(name => labels.includes("bot:" + name));
+              if (selected.length > 1) {
+                core.setFailed("Mehrere Bot-Labels gefunden. Bitte nur eines setzen.");
+                return;
+              }
+              bot = selected[0];
+              const unrelatedLabel = payload.action === "labeled" &&
+                payload.label.name.toLowerCase() !== "bot:" + bot;
+              if (!bot || unrelatedLabel) {
+                core.info("Kein neuer Bot-Auftrag.");
+                return;
+              }
             }
-            core.setOutput("pr_number", String(context.payload.pull_request.number));
+            core.setOutput("name", bot);
+            core.setOutput("pr_number", String(pr.number));
+            core.setOutput("head_sha", pr.head.sha);
 
-      - name: Skip when no bot label is set
-        if: steps.bot.outputs.name == ''
+      - name: Select worker mode
+        id: mode
+        if: steps.bot.outputs.name != ''
+        env:
+          HAS_ID: ${{ secrets.FINREG_APP_ID != '' }}
+          HAS_KEY: ${{ secrets.FINREG_APP_PRIVATE_KEY != '' }}
         run: |
-          echo "No bot selected. Add one label: bot:codex, bot:claude or bot:gemini."
+          if [[ "$HAS_ID" != "$HAS_KEY" ]]; then
+            echo "::error::FINREG_APP_ID und FINREG_APP_PRIVATE_KEY müssen gemeinsam konfiguriert werden."
+            exit 1
+          elif [[ "$HAS_ID" == true ]]; then
+            echo "mode=app" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=direct" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Create GitHub App token
         id: app-token
-        # Erst nach der Label-Auswertung: PRs ohne Bot-Label brauchen kein App-Token.
-        if: steps.bot.outputs.name != ''
+        if: steps.mode.outputs.mode == 'app'
         uses: actions/create-github-app-token@df432ceedc7162793a195dd1713ff69aefc7379e # v2.0.6
         with:
           app-id: ${{ secrets.FINREG_APP_ID }}
           private-key: ${{ secrets.FINREG_APP_PRIVATE_KEY }}
 
       - name: Dispatch bot request
-        if: steps.bot.outputs.name != ''
+        if: steps.mode.outputs.mode == 'app'
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          PR_NUMBER: ${{ steps.bot.outputs.pr_number }}
+          BOT: ${{ steps.bot.outputs.name }}
+          HEAD_SHA: ${{ steps.bot.outputs.head_sha }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
-            const prNumber = Number("${{ steps.bot.outputs.pr_number }}");
-            const bot = "${{ steps.bot.outputs.name }}";
-            let headRef = "";
-
-            if (context.eventName === "pull_request") {
-              headRef = context.payload.pull_request.head.ref;
-            } else {
-              const pr = await github.rest.pulls.get({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: prNumber
-              });
-              headRef = pr.data.head.ref;
-            }
-
-            await github.request("POST /repos/{owner}/{repo}/dispatches", {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+            const {PR_NUMBER, BOT, HEAD_SHA} = process.env;
+            const number = Number(PR_NUMBER);
+            await github.rest.repos.createDispatchEvent({
+              ...context.repo,
               event_type: "bot_requested",
               client_payload: {
-                pr_number: prNumber,
-                bot: bot,
+                pr_number: number,
+                bot: BOT,
                 sender: context.actor,
-                head_ref: headRef
+                head_ref: "refs/pull/" + number + "/head",
+                head_sha: HEAD_SHA
               }
             });
+            if (context.eventName === "pull_request") {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: number,
+                body: "Bot routing aktiv: **" + BOT + "** wurde angefordert."
+              });
+            }
+            await core.summary.addRaw("Worker für PR #" + number + " über die GitHub App angefordert.").write();
 
-      - name: Post PR comment
-        if: steps.bot.outputs.name != '' && github.event_name != 'workflow_dispatch'
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
-        with:
-          github-token: ${{ steps.app-token.outputs.token }}
-          script: |
-            const bot = "${{ steps.bot.outputs.name }}";
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              body: `Bot routing aktiv: **${bot}** wurde angefordert.\n\nNächster Schritt: Worker-Workflow verarbeitet \`repository_dispatch:bot_requested\`.`
-            });
-
-      - name: Workflow dispatch summary
-        if: steps.bot.outputs.name != '' && github.event_name == 'workflow_dispatch'
-        run: |
-          echo "Bot routing aktiv: ${{ steps.bot.outputs.name }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "PR #${{ steps.bot.outputs.pr_number }} wurde an den Worker dispatcht." >> "$GITHUB_STEP_SUMMARY"
+  direct:
+    needs: route
+    if: needs.route.outputs.mode == 'direct'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bot-worker-template.yml
+    with:
+      bot: ${{ needs.route.outputs.bot }}
+      pr_number: ${{ needs.route.outputs.pr_number }}
+      head_sha: ${{ needs.route.outputs.head_sha }}
