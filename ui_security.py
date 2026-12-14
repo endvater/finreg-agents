@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 MAX_UPLOAD_FILES = 20
 MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_TOTAL_BYTES = 50 * 1024 * 1024
-UPLOAD_EXTENSIONS = {
-    "pdf",
-    "xlsx",
-    "csv",
-    "json",
-    "yaml",
-    "yml",
-    "txt",
-    "log",
-    "png",
-    "jpg",
-    "jpeg",
+UPLOAD_FOLDERS = {
+    "pdf": "pdfs",
+    "xlsx": "excel",
+    "csv": "excel",
+    "json": "interviews",
+    "yaml": "interviews",
+    "yml": "interviews",
+    "txt": "interviews",
+    "log": "logs",
+    "png": "screenshots",
+    "jpg": "screenshots",
+    "jpeg": "screenshots",
 }
+UPLOAD_EXTENSIONS = frozenset(UPLOAD_FOLDERS)
+
+
+def upload_path(name: str) -> Path:
+    """Einheitliche Dateiendungen auch auf Dateisystemen mit Groß-/Kleinschreibung."""
+    filename = Path(Path(name).name)
+    suffix = filename.suffix.lower()
+    return Path(UPLOAD_FOLDERS[suffix[1:]]) / filename.with_suffix(suffix)
 
 
 def validate_uploads(files) -> str | None:
@@ -25,10 +35,15 @@ def validate_uploads(files) -> str | None:
     if len(files) > MAX_UPLOAD_FILES:
         return f"Höchstens {MAX_UPLOAD_FILES} Dateien pro Upload erlaubt."
     total = 0
+    targets = set()
     for file in files:
-        extension = file.name.rsplit(".", 1)[-1].lower()
-        if extension not in UPLOAD_EXTENSIONS:
+        try:
+            target = upload_path(file.name)
+        except KeyError:
             return f"Dateityp nicht zugelassen: {file.name}"
+        if target in targets:
+            return f"Doppelter Dateiname: {target.name}"
+        targets.add(target)
         if file.size > MAX_UPLOAD_FILE_BYTES:
             return f"Datei überschreitet {MAX_UPLOAD_FILE_BYTES // 1024**2} MiB: {file.name}"
         total += file.size

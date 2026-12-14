@@ -12,9 +12,11 @@ Die Policy ist versioniert in governance/policies/routing_policy.json hinterlegt
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 _POLICY_PATH = Path(__file__).parent / "policies" / "routing_policy.json"
 
@@ -116,22 +118,43 @@ def decide_route(
     )
 
 
-def validate_local_endpoint() -> None:
-    """Nur Betreiber dürfen zusätzliche selbst gehostete Ollama-Ziele freigeben."""
-    import os
-    from urllib.parse import urlsplit
+def ollama_endpoint() -> str:
+    """Einheitliche Zieladresse für Routing, Modellauswahl und beide Clients."""
+    endpoint = os.getenv("OLLAMA_HOST", "http://localhost:11434").strip()
+    bare_host = "://" not in endpoint
+    if bare_host:
+        endpoint = "http://" + endpoint
+    try:
+        dest = urlsplit(endpoint)
+        port = dest.port
+    except ValueError as exc:
+        raise ValueError("Ungültige Zieladresse in OLLAMA_HOST.") from exc
+    if (
+        dest.scheme not in {"http", "https"}
+        or not dest.hostname
+        or dest.username is not None
+        or port == 0
+        or dest.netloc.endswith(":")
+        or "\\" in dest.netloc
+    ):
+        raise ValueError("Ungültige Zieladresse in OLLAMA_HOST.")
+    if dest.hostname == "0.0.0.0":
+        # Bind-Adresse eines Servers, als Client nur über Loopback ansprechen.
+        dest = dest._replace(netloc="127.0.0.1" + (f":{port}" if port else ""))
+    if bare_host and port is None:
+        dest = dest._replace(netloc=dest.netloc + ":11434")
+    return dest.geturl()
 
-    endpoint = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-    dest = urlsplit(endpoint)
+
+def validate_local_endpoint() -> str:
+    """Nur Betreiber dürfen zusätzliche selbst gehostete Ollama-Ziele freigeben."""
+    endpoint = ollama_endpoint()
     approved = {"localhost", "127.0.0.1", "::1", "ollama", "host.docker.internal"}
     approved.update(
         h.strip().lower()
         for h in os.getenv("FINREG_LOCAL_OLLAMA_HOSTS", "").split(",")
         if h.strip()
     )
-    if (
-        dest.scheme not in {"http", "https"}
-        or dest.hostname not in approved
-        or dest.username is not None
-    ):
+    if urlsplit(endpoint).hostname not in approved:
         raise ValueError("OLLAMA_HOST ist nicht als lokales Ziel freigegeben.")
+    return endpoint

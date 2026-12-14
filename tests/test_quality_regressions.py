@@ -120,19 +120,60 @@ def test_resume_mid_section_once_in_catalog_order(offline, tmp_path, budget):
     ]
 
 
-def test_no_input_is_explicit_review_and_checkpoint_is_input_bound(offline, tmp_path):
+def test_empty_misplaced_and_filtered_inputs_abort_without_report(offline, tmp_path):
+    base = tmp_path / "docs"
+    (base / "interviews").mkdir(parents=True)
+    out = tmp_path / "out"
+    for misplaced in (False, True):
+        if misplaced:
+            (base / "beleg.pdf").touch()
+        with pytest.raises(ValueError, match="Keine Dokumente gefunden"):
+            run(out, input_dir=str(base))
+    (base / "interviews" / "kurz.txt").write_text("Inhaltsverzeichnis")
+    with pytest.raises(ValueError, match="Relevanzfilter"):
+        run(out, input_dir=str(base), use_relevance_filter=True)
+    assert json.loads((out / "relevance_sampling.json").read_text())["kept"] == 0
+    assert not list(out.glob("*bericht*"))
+    assert not (out / ".checkpoints").exists()
+    offline.invoke.assert_not_called()
+
+
+def test_checkpoint_is_input_bound(offline, tmp_path):
     base = tmp_path / "docs"
     (base / "excel").mkdir(parents=True)
     out = tmp_path / "out"
-    result, _ = run(out, input_dir=str(base), sektionen_filter=["S01"])
-    offline.invoke.assert_not_called()
-    assert all(
-        b["review_erforderlich"] and not b["model_evaluated"]
-        for b in result["sektionen"][0]["befunde"]
-    )
+    (base / "excel" / "liste.csv").write_text("Spalte,Wert\nMeldungen,2\n")
+    run(out, input_dir=str(base), sektionen_filter=["S01"])
     (base / "excel" / "liste.csv").write_text("Spalte,Wert\nMeldungen,3\n")
     with pytest.raises(ValueError, match="passt nicht"):
         run(out, input_dir=str(base), sektionen_filter=["S01"], resume=True)
+
+
+@pytest.mark.parametrize(
+    "failure, error",
+    [
+        ("pipeline.gov_eval.load_golden", json.JSONDecodeError("Ungültig", "{", 1)),
+        ("pipeline.gov_monitoring.write_run_summary", OSError("Schreibfehler")),
+    ],
+)
+def test_governance_failure_keeps_reports_blocked_including_resume(
+    offline, tmp_path, failure, error
+):
+    def blocked_report(resume):
+        report, paths = run(tmp_path, sektionen_filter=["S01"], resume=resume)
+        gate = report["zusammenfassung"]["gate"]
+        assert gate["passed"] is False and gate["note"].startswith("Nicht bewertet")
+        assert "governance_summary" not in paths
+        for fmt in ("markdown", "html"):
+            assert gate["note"] in Path(paths[fmt]).read_text()
+        return gate["audit_id"]
+
+    with patch(failure, side_effect=error):
+        original_id = blocked_report(resume=False)
+        assert offline.invoke.called
+        offline.reset_mock()
+        assert blocked_report(resume=True) == original_id
+        offline.invoke.assert_not_called()
 
 
 def test_no_release_with_missing_ambiguous_or_unvalidated_evidence():
@@ -287,7 +328,10 @@ def test_default_enforces_both_routes(monkeypatch, tmp_path):
     monkeypatch.delenv("FINREG_LOCAL_OLLAMA_HOSTS", raising=False)
     with pytest.raises(ValueError, match="lokales Ziel"):
         run(tmp_path)
-    with pytest.raises(ValueError, match="lokale Verarbeitung"):
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(ValueError, match="lokale Verarbeitung"),
+    ):
         run(tmp_path, enforce_routing=False, provider="openai")
 
 
@@ -460,6 +504,27 @@ def test_ui_executes_local_demo_and_dashboard_reads_session(
     assert not summaries[0]["gate"]["passed"]
     assert summaries[0]["route"]["effective_provider"] == "ollama"
     assert summaries[0]["route"]["embedding_provider"] == "fastembed"
+    # AppTest führt kein JavaScript aus. Simuliere den Schlüssel, den der Tab
+    # beim nächsten Laden zurückgibt, und prüfe die echte Dateiwiederherstellung.
+    tab = SimpleNamespace(token=app.session_state["tab_key"])
+    with (
+        patch("ui_workspace._tab", return_value=tab),
+        patch("urllib.request.urlopen", side_effect=OSError("offline")),
+    ):
+        restored = AppTest.from_file(
+            str(Path(pipeline.__file__).with_name("app.py")), default_timeout=15
+        ).run()
+        assert not restored.exception
+        assert restored.session_state["reports"]["json"] == paths["json"]
+        assert restored.session_state["run_history"] == app.session_state["run_history"]
+        # Ein Verzeichnisname allein darf keinen Zugriff auf die Daten vermitteln.
+        tab.token = app.session_state["workspace_id"]
+        other = AppTest.from_file(
+            str(Path(pipeline.__file__).with_name("app.py")), default_timeout=15
+        ).run()
+        assert not other.exception
+        assert other.session_state["reports"] is None
+        assert not other.session_state["run_history"]
     dash = AppTest.from_file(
         str(Path(pipeline.__file__).with_name("dashboard.py")), default_timeout=15
     ).run()

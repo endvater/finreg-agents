@@ -90,7 +90,7 @@ def write_run_summary(summary: dict, output_dir: str | Path) -> str:
     return str(path)
 
 
-def collect_runs(output_dir: str | Path) -> list[dict]:
+def collect_runs(output_dir: str | Path, *, include_traces: bool = False) -> list[dict]:
     """Liest alle governance_summary_*.json eines Verzeichnisses (neueste zuerst)."""
     out = Path(output_dir)
     if not out.exists():
@@ -100,10 +100,41 @@ def collect_runs(output_dir: str | Path) -> list[dict]:
         if f.name == "governance_summary_latest.json":
             continue
         try:
-            runs.append(json.loads(f.read_text(encoding="utf-8")))
+            summary = json.loads(f.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             continue
+        if include_traces:
+            # Pfad nur vom gefundenen Dateinamen ableiten, nie aus JSON übernehmen.
+            run_id = f.stem.removeprefix("governance_summary_")
+            trace = f.with_name(f"decision_trace_{run_id}.jsonl")
+            summary["trace_path"] = (
+                trace
+                if run_id == summary.get("run_id")
+                and trace.is_file()
+                and not trace.is_symlink()
+                else None
+            )
+        runs.append(summary)
     return sorted(runs, key=lambda r: r.get("timestamp", ""), reverse=True)
+
+
+def latest_trace_pair(runs: list[dict]) -> tuple[dict, dict] | None:
+    """Zum jüngsten vergleichbaren Lauf den direkten Vorgänger derselben Gruppe finden."""
+    groups = {}
+    for run in runs:  # collect_runs liefert die neuesten zuerst
+        path = run.get("trace_path")
+        # Ältere Summaries kennen kein Institut. Nur dieselbe Prüfung ist dann sicher zuordenbar.
+        identity = run.get("institution_id") or run.get("audit_id")
+        if not path or not identity or not run.get("regulatorik"):
+            continue
+        key = (path.parent, identity, run["regulatorik"], run.get("catalog_version"))
+        group = groups.setdefault(key, [])
+        if len(group) < 2:
+            group.append(run)
+    for group in groups.values():
+        if len(group) == 2:
+            return group[1], group[0]
+    return None
 
 
 def fleet_snapshot(output_dir: str | Path) -> dict:

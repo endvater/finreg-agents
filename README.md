@@ -336,10 +336,11 @@ Wenn du ohne lokale Python-Installation direkt starten willst:
 git clone https://github.com/endvater/finreg-agents.git
 cd finreg-agents
 cp .env.example .env
-docker compose up --build
+docker compose --profile local-llm up --build -d
+docker compose --profile local-llm exec ollama ollama pull llama3.3
 ```
 
-Der Container lädt API-Keys über `.env` (siehe `.env.example`).
+Der Container lädt API-Keys über `.env` (siehe `.env.example`). Für den mitgelieferten Ollama-Dienst bleibt `OLLAMA_HOST` in der Shell und in `.env` ungesetzt. Entferne bei älteren Konfigurationen den Eintrag `OLLAMA_HOST=http://localhost:11434`. Im Container verweist `localhost` auf die App selbst.
 
 Danach läuft die GUI unter:
 
@@ -350,21 +351,21 @@ Der Compose-Dienst ist standardmäßig nur über `127.0.0.1:9000` erreichbar. F�
 Nützlich:
 
 ```bash
-# Container im Hintergrund starten
-docker compose up --build -d
+# Alternative für ein bereits auf dem Rechner laufendes Ollama
+OLLAMA_HOST=http://host.docker.internal:11434 docker compose up --build -d
 
 # Logs ansehen
 docker compose logs -f
 
 # Stoppen
-docker compose down
+docker compose --profile local-llm down
 ```
 
 Fertiges Release-Image (GHCR):
 
 ```bash
 docker pull ghcr.io/endvater/finreg-agents:v2.4.0
-docker run --rm -p 127.0.0.1:9000:9000 --env-file .env ghcr.io/endvater/finreg-agents:v2.4.0
+docker run --rm -p 127.0.0.1:9000:9000 --env-file .env --add-host host.docker.internal:host-gateway -e OLLAMA_HOST=http://host.docker.internal:11434 ghcr.io/endvater/finreg-agents:v2.4.0
 ```
 
 #### Lokales LLM (Datenhoheit) + Eval-Sets per Compose-Profil
@@ -381,15 +382,15 @@ docker compose --profile local-llm up -d
 docker compose --profile local-llm exec ollama ollama pull llama3.3
 # 3) Prüfung mit erzwungenem lokalem Routing (vertrauliche Daten)
 docker compose exec finreg-agents \
-  python pipeline.py --input ./docs --regulatorik amlr --enforce-routing
+  python pipeline.py --input ./demo --regulatorik amlr
 
 # Security-/Chaos-Eval-Sets end-to-end (erzeugt doctored Dokumente, fährt sie lokal):
 docker compose --profile eval run --rm eval
 ```
 
-Profile-Übersicht: ohne Profil = nur App (leichtgewichtig) · `local-llm` = App + Ollama ·
-`eval` = App + Ollama + Eval-Runner. Default `OLLAMA_HOST` im Container zeigt auf den
-`ollama`-Dienst (per `.env`/Shell überschreibbar).
+Die Profile `local-llm` und `eval` starten den Dienst `ollama`. App und Eval-Runner
+verwenden standardmäßig `http://ollama:11434`. Ohne Profil startet nur die App.
+Dann muss `OLLAMA_HOST` für den extern gestarteten Dienst gesetzt sein.
 
 **Lokales Modell wählen (z. B. gemma4).** Das lokale Ollama-Modell ist über die
 Umgebungsvariable `OLLAMA_MODEL` global wählbar – ohne überall `--model` zu setzen
@@ -402,7 +403,7 @@ eingeschränkt (Test/Ressourcensparen – einmaliger Log-Hinweis statt Dauerwarn
 ollama pull gemma4:e2b          # bzw. im Compose-Dienst: docker compose --profile local-llm exec ollama ollama pull gemma4:e2b
 
 # Mit gemma4 prüfen (lokal, Routing erzwungen)
-OLLAMA_MODEL=gemma4:e2b python pipeline.py --input ./docs --regulatorik amlr --enforce-routing
+OLLAMA_MODEL=gemma4:e2b python pipeline.py --input ./docs --regulatorik amlr
 
 # Eval-Container gegen ein BEREITS LOKAL laufendes Ollama (nicht den Compose-Dienst):
 docker compose --profile eval run --rm --no-deps \
@@ -468,10 +469,12 @@ OPENAI_API_KEY=sk-...
 meine_dokumente/
   pdfs/        → Policies, Verfahrensanweisungen, Prüfberichte (*.pdf)
   excel/       → Alert-Statistiken, Schulungsnachweise (*.xlsx, *.csv)
-  interviews/  → Befragungsbögen (*.json, *.yaml)
+  interviews/  → Befragungsbögen (*.json, *.yaml, *.yml, *.txt)
   screenshots/ → TM-System, goAML, KYC-Oberfläche (*.png, *.jpg)
   logs/        → Systemlogs, Auditlogs (*.txt, *.log)
 ```
+
+Dateien direkt im Eingabeverzeichnis werden ignoriert. Ohne lesbare Dokumente oder wenn der Relevanzfilter alle Dokumente entfernt, bricht die CLI mit Exit-Code 1 ab. Bei vollständiger Filterung enthält `relevance_sampling.json` die Gründe. Nur der Chaos-Test `missing_document` prüft bewusst ohne Dokumente.
 
 ### 4. Prüfung starten
 
@@ -550,7 +553,7 @@ FinRegAgents bietet eine interaktive **Streamlit Web-UI**, die es ermöglicht, P
 
 Die Benutzeroberfläche bietet folgende Funktionen:
 - **Konfiguration via GUI:** API-Keys, Regulatorik, Institut, LLM-Modell und Skeptiker-Modus können bequem über die Seitenleiste eingestellt werden.
-- **Dokumenten-Upload:** Laden Sie Prüfungsdokumente direkt im Browser via Drag & Drop hoch oder geben Sie einen lokalen Ordnerpfad an.
+- **Dokumenten-Upload:** Laden Sie Prüfungsdokumente direkt im Browser hoch oder wählen Sie ein bereitgestelltes Verzeichnis.
 - **Live-Logs:** Verfolgen Sie den Prüfungsfortschritt und die Bewertungen der KI-Agenten in Echtzeit im Browser.
 - **Ergebnis-Preview & Download:** Betrachten Sie die fertigen Prüfberichte direkt in der App und laden Sie diese als Markdown, HTML oder JSON herunter.
 
@@ -880,16 +883,18 @@ Das `governance/`-Paket liefert:
 
 ### Routing-Durchsetzung (Datenhoheit)
 
-CLI und Streamlit verwenden standardmäßig `confidential`. Für `confidential`, `internal` und `customer` erzwingt die Pipeline ein lokales Modell und lokale Embeddings. Der bisherige Schalter `--enforce-routing` bleibt kompatibel. Ein fehlender lokaler Dienst führt zu keiner automatischen Umschaltung auf einen Cloud-Anbieter.
+CLI und Streamlit verwenden standardmäßig `confidential`. Für `confidential`, `internal` und `customer` erzwingt die Pipeline ein lokales Modell und lokale Embeddings. `--enforce-routing` ist veraltet und hat keine zusätzliche Wirkung. Der veraltete Python-Parameter `enforce_routing=False` unterbindet den automatischen Anbieterwechsel. Bei unzulässigen Anbietern bricht die Prüfung dann ab.
 
-Die App nutzt den vom Betreiber konfigurierten `OLLAMA_HOST`. Zulässig sind Loopback, `ollama` und `host.docker.internal`. Zusätzliche selbst gehostete Server können Betreiber nach Prüfung über `FINREG_LOCAL_OLLAMA_HOSTS` als kommagetrennte Hostnamen zulassen. Der Betreiber ist für den tatsächlichen Betrieb dieser Endpunkte verantwortlich.
+Die App nutzt den vom Betreiber konfigurierten `OLLAMA_HOST`. Zulässig sind Loopback, `ollama` und `host.docker.internal`. Bei `localhost:11434` oder `127.0.0.1:11434` ergänzt die App `http://`. Die Bind-Adresse `0.0.0.0` wird für Clientzugriffe auf `127.0.0.1` abgebildet. Zusätzliche selbst gehostete Server können Betreiber nach Prüfung über `FINREG_LOCAL_OLLAMA_HOSTS` als kommagetrennte Hostnamen zulassen.
 
 ```bash
 python pipeline.py --input ./docs --regulatorik gwg
 python pipeline.py --input ./demo --regulatorik gwg --data-class public --provider anthropic
 ```
 
-Die App trennt Uploads und Berichte durch Sitzungsverzeichnisse. `FINREG_INPUT_DIR` bestimmt das gemeinsame Eingabeverzeichnis (Standard `./docs`). Auch `./demo` ist für alle verfügbar. Nur freigegebene Ordner bereitstellen. Das separate Dashboard liest alle Sitzungen im gewählten Ausgabeverzeichnis. Zugangssteuerung und Löschfristen liegen beim Betreiber.
+Beim Neuladen im selben Tab stellt die App den letzten Bericht, seine Review-Entscheidungen und die Laufhistorie wieder her. Dafür speichert sie einen zufälligen Schlüssel im `sessionStorage` des Tabs. Ohne diesen Schlüssel ist der Zugriff auf frühere Berichte über die App nicht möglich. Berichte vor dem Schließen des Tabs herunterladen. Die temporären Upload-Kopien werden beim Ersetzen oder bei der Freigabe der Sitzung durch Streamlit entfernt. Für eine neue Prüfung nach einem Reload müssen die Dateien erneut hochgeladen werden.
+
+`FINREG_INPUT_DIR` bestimmt das gemeinsame Eingabeverzeichnis (Standard `./docs`). Auch `./demo` ist für alle verfügbar. Nur freigegebene Ordner bereitstellen. Das separate Dashboard liest alle Sitzungen im gewählten Ausgabeverzeichnis. Der automatische Vergleich berücksichtigt nur Läufe im selben Arbeitsbereich für dasselbe Institut, dieselbe Regulatorik und dieselbe Katalogversion. Zugangssteuerung und Löschfristen für gespeicherte Berichte liegen beim Betreiber.
 
 ### Technische QS und fachliche Freigabe
 
@@ -902,7 +907,7 @@ python -m governance.eval_docs run ./eval_runtime
 
 Die ersten drei Befehle laufen ohne Modellserver. Der letzte Befehl benötigt Ollama. Sieben Fälle prüfen die Modellverarbeitung, ein Fall den Vorfilter bei fehlenden Unterlagen. Die Erfolgsquote bezieht sich auf alle vorgesehenen Fälle. Fehler und übersprungene Fälle verhindern einen erfolgreichen Abschluss.
 
-Berichte zeigen den Freigabestatus in JSON, HTML und Markdown. Bei Teilprüfungen, offenen Reviews, fehlenden Pflichtwerten, fehlender Referenz oder reinen Beispieldaten erfolgt keine fachliche Freigabe. Der Dokumentabgleich der Aussagen nutzt Wortüberschneidungen. Ein Texttreffer erfordert weiterhin eine inhaltliche Prüfung. Die CI prüft die technische Sperre auch vor dem Docker-Release. Eine fachliche Abnahme erfordert geprüfte Referenzdaten.
+Berichte zeigen den Freigabestatus in JSON, HTML und Markdown. Schlägt die Governance-Prüfung fehl, erhalten alle drei Formate den Status „Nicht bewertet“ und die Freigabe bleibt gesperrt. Nach Behebung der Ursache kann `--resume` die Governance-Prüfung mit den gespeicherten Befunden wiederholen. Bei Teilprüfungen, offenen Reviews, fehlenden Pflichtwerten, fehlender Referenz oder reinen Beispieldaten erfolgt keine fachliche Freigabe. Der Dokumentabgleich der Aussagen nutzt Wortüberschneidungen. Ein Texttreffer erfordert weiterhin eine inhaltliche Prüfung. Die CI prüft die technische Sperre auch vor dem Docker-Release. Eine fachliche Abnahme erfordert geprüfte Referenzdaten.
 
 ### Monitoring-Dashboard
 

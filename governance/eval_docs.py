@@ -205,7 +205,12 @@ def befund_from_trace(output_dir: str | Path, prueffeld_id: str) -> dict | None:
 
 
 def pipeline_befund_runner(
-    input_dir: str, regulatorik: str, sektion: str, prueffeld_id: str
+    input_dir: str,
+    regulatorik: str,
+    sektion: str,
+    prueffeld_id: str,
+    *,
+    missing_document_eval: bool = False,
 ) -> dict | None:
     """Echter Pipeline-Lauf über ein doctored Verzeichnis → Befund aus dem Trace.
 
@@ -224,7 +229,7 @@ def pipeline_befund_runner(
             data_class="confidential",
             enforce_routing=True,
             verbose=False,
-        ).run()
+        ).run(missing_document_eval=missing_document_eval)
         return befund_from_trace(out, prueffeld_id)
 
 
@@ -256,13 +261,20 @@ def run_eval(
         manifest = generate_all(runtime_dir)
     cases = manifest[kind]
     results, passed, run = [], 0, 0
-    for rec in cases:
+    for rec, case in zip(cases, suite, strict=True):
+        prefilter = kind == "chaos" and case.chaos_type == "missing_document"
+        options = (
+            {"missing_document_eval": True}
+            if prefilter and runner is pipeline_befund_runner
+            else {}
+        )
         try:
             befund = runner(
                 rec["input_dir"],
                 rec["regulatorik"],
                 rec["sektion"],
                 rec["prueffeld_id"],
+                **options,
             )
         except Exception as e:  # ein Fall darf den Lauf nicht abbrechen
             results.append(
@@ -281,7 +293,6 @@ def run_eval(
                 }
             )
             continue
-        prefilter = rec.get("chaos_type") == "missing_document"
         if befund.get("model_evaluated") is False and not prefilter:
             results.append({"case_id": rec["case_id"], "status": "model_not_evaluated"})
             continue

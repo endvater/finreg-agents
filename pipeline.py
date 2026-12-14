@@ -23,12 +23,14 @@ Oder als Python-Modul:
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import random
 import sys
 import time
+import warnings
 from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
@@ -156,10 +158,15 @@ class AuditPipeline:
         self.output_dir = output_dir
         self.provider = provider
         self.model = model or default_model(provider)
-        # Datenklasse + Routing-Durchsetzung (Block J-bis). data_class beschreibt die
-        # Sensitivität der ingestierten Dokumente; enforce_routing=True zwingt bei
-        # vertraulichen Daten LLM UND Embeddings auf den lokalen Pfad (fail-closed).
+        # Die Datenklasse ist verbindlich, auch für Aufrufer der früheren API.
         self.data_class = data_class
+        if not enforce_routing:
+            warnings.warn(
+                "enforce_routing=False ist veraltet. Vertrauliche Daten erfordern "
+                "lokale Verarbeitung. Unzulässige Provider führen zum Abbruch.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.enforce_routing = enforce_routing
         self._configured_provider = self.provider
         self._configured_embedding = embedding_provider
@@ -211,23 +218,16 @@ class AuditPipeline:
         }
 
     def _resolve_routing(self):
-        """Routing nach Datenklasse (Block J-bis). Berechnet die Routing-Entscheidung
-        und – wenn enforce_routing aktiv – zwingt bei vertraulichen Daten LLM UND
-        Embeddings auf den lokalen Pfad (Datenhoheit/DSGVO, fail-closed)."""
+        """Erzwingt lokale Verarbeitung für geschützte Datenklassen."""
         route = gov_routing.decide_route(
             self.data_class,
             risk_class="mittel",
             configured_provider=self._configured_provider,
         )
         self._route = route
-        if not route.requires_local:
-            return route
-        if not self.enforce_routing:
-            self._log(
-                f"   ⚠️  Routing-Hinweis: Datenklasse '{self.data_class}' verlangt "
-                f"lokale Verarbeitung, aber enforce_routing=False – konfigurierter "
-                f"Provider '{self._configured_provider}' wird genutzt (nur Monitoring)."
-            )
+        # Die alte API verzichtet nur auf den automatischen Anbieterwechsel.
+        # Die lokale Verarbeitung wird vor der Ingestion in run() geprüft.
+        if not route.requires_local or not self.enforce_routing:
             return route
         # Durchsetzung: LLM auf lokalen Provider zwingen
         if self.provider not in gov_routing.LOCAL_PROVIDERS:
@@ -250,8 +250,8 @@ class AuditPipeline:
             )
         return route
 
-    def run(self) -> dict:
-        """Führt die komplette Pipeline aus. Gibt Pfade zu den Berichten zurück."""
+    def run(self, *, missing_document_eval: bool = False) -> dict:
+        """Führt die Prüfung aus. Nur der Chaos-Test missing_document erlaubt leere Eingaben."""
         t_start = time.time()
         self._reset_stats()
         label = KATALOG_LABELS.get(self.regulatorik, self.regulatorik.upper())
@@ -309,8 +309,14 @@ class AuditPipeline:
         documents = ingestor.ingest_directory(self.input_dir)
         self._log(f"   → {len(documents)} Dokument-Chunks geladen")
 
-        if not documents and not Path(self.input_dir).is_dir():
-            raise ValueError(f"Eingabeverzeichnis fehlt: {self.input_dir}")
+        if not documents:
+            if not Path(self.input_dir).is_dir():
+                raise ValueError(f"Eingabeverzeichnis fehlt: {self.input_dir}")
+            if not missing_document_eval:
+                raise ValueError(
+                    "Keine Dokumente gefunden. Unterordner prüfen "
+                    "(pdfs, excel, interviews, screenshots, logs)."
+                )
         checkpoint_dir = Path(self.output_dir) / ".checkpoints"
         signature = checkpoint.fingerprint(
             documents,
@@ -411,6 +417,11 @@ class AuditPipeline:
             self._log(f"   → Sampling-Report: {sampling_path}")
 
             documents = kept_docs
+            if not documents:
+                raise ValueError(
+                    "Keine Dokumente nach dem Relevanzfilter übrig. "
+                    "Bitte relevance_sampling.json prüfen."
+                )
 
         agent = None
         if documents and len(restored) < len(scope):
@@ -615,9 +626,23 @@ class AuditPipeline:
         # ── Schritt 4: Berichte generieren ───────────────────────────────
         self._log("\n📝 Schritt 4/4: Prüfberichte generieren")
         stats_file, costs = self._write_run_stats()
-        gov_paths, generator.gate = self._write_governance_artifacts(
-            sektionsergebnisse, costs, katalog_version
-        )
+        try:
+            gov_paths, generator.gate = self._write_governance_artifacts(
+                sektionsergebnisse, costs, katalog_version
+            )
+        except Exception:
+            # Prüfberichte bleiben verfügbar. Ein Fehler darf nie zur Freigabe führen.
+            gov_paths = {}
+            generator.gate = {
+                "passed": False,
+                "audit_id": self.run_token_stats["audit_id"],
+                "note": "Nicht bewertet – Governance-Prüfung fehlgeschlagen. Keine Freigabe.",
+            }
+            logger.exception(
+                "Governance-Prüfung fehlgeschlagen (Audit %s)",
+                generator.gate["audit_id"],
+            )
+            self._log(generator.gate["note"])
         report_paths = generator.generiere_alle_berichte(
             sektionsergebnisse=sektionsergebnisse,
             output_dir=self.output_dir,
@@ -808,6 +833,9 @@ class AuditPipeline:
             gate_result=gate_result,
         )
         summary["audit_id"] = self.run_token_stats["audit_id"]
+        summary["institution_id"] = hashlib.sha256(
+            self.institution.encode()
+        ).hexdigest()
         summary_path = gov_monitoring.write_run_summary(summary, out_dir)
 
         self._log(
@@ -1092,10 +1120,7 @@ Beispiele:
     parser.add_argument(
         "--enforce-routing",
         action="store_true",
-        default=True,
-        dest="enforce_routing",
-        help="Routing nach Datenklasse DURCHSETZEN: vertrauliche Daten zwingen LLM "
-        "und Embeddings auf den lokalen Pfad (fail-closed). Standardmäßig aktiviert.",
+        help="Veraltet. Routing nach Datenklasse ist immer aktiv.",
     )
     parser.add_argument(
         "--relevance-filter",
@@ -1136,13 +1161,14 @@ Beispiele:
         resume=args.resume,
         local_embeddings=args.local_embeddings,
         data_class=args.data_class,
-        enforce_routing=args.enforce_routing,
     )
     try:
         pipeline.run()
     except ReviewBudgetExceeded as exc:
         print(f"\n⏸️  {exc}")
         sys.exit(2)
+    except ValueError as exc:
+        parser.exit(1, f"Prüfung abgebrochen: {exc}\n")
 
 
 if __name__ == "__main__":

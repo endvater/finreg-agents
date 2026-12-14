@@ -16,6 +16,35 @@ def test_report_labels_cover_all_regulatoriken():
     assert not missing, f"BerichtGenerator-Labels fehlen für: {missing}"
 
 
+def test_drift_never_pairs_different_workspaces_institutions_or_catalogs(tmp_path):
+    def add(workspace, institution, reg, run_id, timestamp):
+        root = tmp_path / workspace
+        monitoring.write_run_summary(
+            dict(
+                institution_id=institution,
+                regulatorik=reg,
+                run_id=run_id,
+                timestamp=timestamp,
+            ),
+            root,
+        )
+        (root / f"decision_trace_{run_id}.jsonl").touch()
+
+    def pair():
+        return monitoring.latest_trace_pair(
+            monitoring.collect_runs(tmp_path, include_traces=True)
+        )
+
+    add("one", "a", "gwg", "z", "01")
+    add("two", "a", "gwg", "y", "02")
+    add("one", "b", "gwg", "x", "03")
+    add("one", "a", "dora", "w", "04")
+    assert pair() is None
+    add("one", "a", "gwg", "a", "05")
+    add("two", "b", "gwg", "b", "06")
+    assert [r["run_id"] for r in pair()] == ["z", "a"]
+
+
 # ── Block C: Evidence / Provenienz ──────────────────────────────────────────
 def test_quote_hash_stable_and_normalized():
     a = evidence.quote_hash("  Der  Kunde   wurde identifiziert. ")

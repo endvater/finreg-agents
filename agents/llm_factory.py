@@ -23,6 +23,8 @@ import logging
 import os
 from typing import Any
 
+from governance.routing import ollama_endpoint
+
 logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ #
@@ -288,9 +290,7 @@ def _build_ollama(model, temperature, max_tokens, **kwargs):
             "langchain-ollama ist nicht installiert. "
             "Installieren: pip install langchain-ollama"
         )
-    base_url = kwargs.pop(
-        "base_url", os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-    )
+    base_url = kwargs.pop("base_url", None) or ollama_endpoint()
 
     if (
         model not in OLLAMA_MIN_RECOMMENDED_MODELS

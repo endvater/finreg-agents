@@ -22,6 +22,8 @@ import logging
 import os
 from typing import Any
 
+from governance.routing import ollama_endpoint
+
 logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ #
@@ -163,9 +165,7 @@ def _build_ollama_embed(model: str, **kwargs):
             "llama-index-embeddings-ollama ist nicht installiert. "
             "Installieren: pip install llama-index-embeddings-ollama"
         )
-    base_url = kwargs.pop(
-        "base_url", os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-    )
+    base_url = kwargs.pop("base_url", None) or ollama_endpoint()
     return OllamaEmbedding(model_name=model, base_url=base_url, **kwargs)
 
 

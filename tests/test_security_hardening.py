@@ -9,6 +9,7 @@ from ui_security import (
     MAX_UPLOAD_FILE_BYTES,
     MAX_UPLOAD_TOTAL_BYTES,
     safe_csv_cell,
+    upload_path,
     validate_uploads,
 )
 
@@ -45,6 +46,18 @@ def test_csv_export_disables_formula_evaluation():
     parsed = [row[0] for row in csv.reader(io.StringIO(output.getvalue()))]
     assert parsed == ["'" + value for value in values[:-1]] + ["normal"]
     assert safe_csv_cell(0.7) == 0.7
+
+
+def test_yaml_upload_is_ingested_as_an_interview(tmp_path):
+    from ingestion.ingestor import GwGIngestor
+
+    path = tmp_path / upload_path("../fragebogen.YML")
+    path.parent.mkdir()
+    path.write_text("antwort: Dokumentierte Risikoanalyse", encoding="utf-8")
+    docs = GwGIngestor().ingest_directory(str(tmp_path))
+    assert len(docs) == 1 and docs[0].metadata["input_type"] == "interview"
+    assert "Dokumentierte Risikoanalyse" in docs[0].text
+    assert validate_uploads([_file("fragebogen.yml", 1), _file("fragebogen.YML", 2)])
 
 
 def test_default_compose_binding_is_loopback_only():

@@ -1,9 +1,7 @@
 import streamlit as st
 import os
 import json
-import shutil
-from uuid import uuid4
-from governance.routing import decide_route
+from governance.routing import decide_route, ollama_endpoint, validate_local_endpoint
 import logging
 import csv
 import io
@@ -13,6 +11,7 @@ from datetime import datetime
 from pipeline import AuditPipeline, KATALOG_REGISTRY, KATALOG_LABELS
 from ui_drift import build_befund_index, build_drift_rows
 from ui_security import UPLOAD_EXTENSIONS, safe_csv_cell, validate_uploads
+from ui_workspace import prepare_uploads, workspace_id
 from agents.llm_factory import list_providers, default_model
 
 logger = logging.getLogger(__name__)
@@ -63,10 +62,7 @@ def init_session_state():
 
 
 init_session_state()
-if "workspace_id" not in st.session_state:
-    st.session_state.workspace_id = uuid4().hex
-TMP_DOC_DIR = Path("./streamlit_tmp_docs") / st.session_state.workspace_id
-OUTPUT_DIR = Path("./reports/output") / st.session_state.workspace_id
+OUTPUT_DIR = Path("./reports/output") / workspace_id()
 
 
 def _inject_design_system():
@@ -373,7 +369,7 @@ def _build_evidence_graph_dot(befund: dict) -> str:
 def _find_source_path(source_name: str) -> str | None:
     if not source_name:
         return None
-    input_dir = st.session_state.get("input_dir") or ""
+    input_dir = st.session_state.get("report_input_dir") or ""
     if not input_dir or not Path(input_dir).exists():
         return None
     base = Path(input_dir)
@@ -484,16 +480,18 @@ def _load_review_actions_for_run(run_key: str):
         st.toast(f"{imported} Review-Entscheidungen aus Datei geladen.")
 
 
-def _append_run_history(report_paths: dict):
+def _append_run_history(report_paths: dict) -> bool:
     json_path = report_paths.get("json")
     if not json_path or not Path(json_path).exists():
-        return
-    payload = _read_json_file(json_path) or {}
+        return False
+    payload = _read_json_file(json_path)
+    if not payload:
+        return False
     run_key = _current_run_key(payload)
     token_stats = (_load_run_stats(payload) or {}).get("token_stats", {})
     entry = {
         "run_key": run_key,
-        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "timestamp": run_key,
         "institution": (payload.get("meta") or {}).get("institution", ""),
         "regulatorik": (payload.get("meta") or {})
         .get("audit_trail", {})
@@ -508,6 +506,36 @@ def _append_run_history(report_paths: dict):
         st.session_state.run_history[existing[run_key]] = entry
     else:
         st.session_state.run_history.append(entry)
+    return True
+
+
+def _restore_reports():
+    """Einmal pro Arbeitsbereich die Historie und den jüngsten Bericht laden."""
+    if st.session_state.get("history_loaded") == OUTPUT_DIR:
+        return
+    st.session_state.history_loaded = OUTPUT_DIR
+    st.session_state.run_history = []
+    st.session_state.reports = None
+    st.session_state.report_input_dir = ""
+    for path in sorted(
+        OUTPUT_DIR.glob("*_pruefbericht_*.json"),
+        key=lambda p: p.name.split("_pruefbericht_")[-1],
+    ):
+        paths = {
+            key: str(file)
+            for key, suffix in (
+                ("json", ".json"),
+                ("markdown", ".md"),
+                ("html", ".html"),
+            )
+            if (file := path.with_suffix(suffix)).is_file() and not file.is_symlink()
+        }
+        if _append_run_history(paths):
+            st.session_state.reports = paths
+    if len(st.session_state.run_history) > 1:
+        st.session_state.previous_run_stats = {
+            "token_stats": st.session_state.run_history[-2]["token_stats"]
+        }
 
 
 # --- UI Sidebar ---
@@ -545,7 +573,7 @@ with st.sidebar:
     }
     required_key_env = provider_key_env.get(provider)
     provider_key = ""
-    ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    ollama_host = ""
     if required_key_env:
         provider_key = st.text_input(
             f"{provider.upper()} API Key",
@@ -553,7 +581,11 @@ with st.sidebar:
             help="Nur für diese Sitzung. Leer lassen, um die Serverkonfiguration zu verwenden.",
         )
     else:
-        st.caption("Der Betreiber legt den Ollama-Server fest.")
+        try:
+            ollama_host = validate_local_endpoint() if local_only else ollama_endpoint()
+            st.caption("Der Betreiber legt den Ollama-Server fest.")
+        except ValueError as exc:
+            st.error(str(exc))
 
     st.divider()
 
@@ -566,7 +598,7 @@ with st.sidebar:
 
     with st.expander("Erweiterte Einstellungen"):
         if provider == "ollama":
-            installed = list_ollama_models(ollama_host)
+            installed = list_ollama_models(ollama_host) if ollama_host else []
             if installed:
                 default_ollama = default_model("ollama")
                 # vorausgewählt: konfiguriertes Default, sonst erstes installiertes Modell
@@ -651,46 +683,27 @@ with setup_tab:
             if upload_error:
                 st.error(upload_error)
             upload_ids = [f.file_id for f in uploaded_files]
+            folder = st.session_state.get("upload_folder")
             if (
                 not upload_error
                 and st.session_state.get("prepared_uploads") == upload_ids
-                and TMP_DOC_DIR.is_dir()
+                and folder
+                and Path(folder.name).is_dir()
             ):
-                input_dir = str(TMP_DOC_DIR)
+                input_dir = folder.name
             if st.button(
                 "Dateien für Prüfung vorbereiten", disabled=bool(upload_error)
             ):
-                if TMP_DOC_DIR.exists():
-                    shutil.rmtree(TMP_DOC_DIR)
-
-                for subdir in ["pdfs", "excel", "interviews", "screenshots", "logs"]:
-                    (TMP_DOC_DIR / subdir).mkdir(parents=True, exist_ok=True)
-
-                for f in uploaded_files:
-                    ext = f.name.split(".")[-1].lower()
-                    target_dir = "pdfs"
-                    if ext in ["xlsx", "csv"]:
-                        target_dir = "excel"
-                    elif ext in ["json", "yaml", "txt"]:
-                        target_dir = "interviews"
-                    elif ext in ["png", "jpg", "jpeg"]:
-                        target_dir = "screenshots"
-                    elif ext == "log":
-                        target_dir = "logs"
-
-                    file_path = TMP_DOC_DIR / target_dir / Path(f.name).name
-                    with open(file_path, "wb") as out_f:
-                        out_f.write(f.getbuffer())
-
+                input_dir = str(prepare_uploads(uploaded_files))
                 st.success(
-                    f"{len(uploaded_files)} Dateien erfolgreich in {TMP_DOC_DIR} abgelegt."
+                    f"{len(uploaded_files)} Dateien für die Prüfung vorbereitet."
                 )
-                input_dir = str(TMP_DOC_DIR)
                 st.session_state.prepared_uploads = upload_ids
                 st.session_state.reports = None
     if input_dir != st.session_state.input_dir:
         st.session_state.reports = None
     st.session_state.input_dir = input_dir
+    _restore_reports()
     st.divider()
 
     embedding_provider = "fastembed" if use_local_embeddings else provider
@@ -725,6 +738,7 @@ with setup_tab:
         st.session_state.logs = []
         st.session_state.reports = None
         st.session_state.review_actions = {}
+        st.session_state.loaded_review_runs.clear()
         st.session_state.reprompt_notes = {}
         existing_stats = OUTPUT_DIR / "run_stats.json"
         st.session_state.previous_run_stats = (
@@ -765,6 +779,7 @@ with setup_tab:
             try:
                 report_paths = pipeline.run()
                 st.session_state.reports = report_paths
+                st.session_state.report_input_dir = input_dir
                 _append_run_history(report_paths)
                 st.info(
                     "Prüflauf beendet. Den Freigabestatus findest du unter Ergebnisse."
